@@ -218,6 +218,17 @@ impl<T> SleepMutex<T> {
     }
 
     pub fn lock(&self) -> SleepMutexGuard<'_, T> {
+        if crate::task::process::preemption_enabled() {
+            debug_assert!(
+                x86_64::instructions::interrupts::are_enabled(),
+                "SleepMutex::lock ihlali: Kesmeler kapaliyken (IF=0) SleepMutex alinamaz!"
+            );
+            debug_assert_eq!(
+                crate::sync::irq_locks_held(),
+                0,
+                "SleepMutex::lock ihlali: IrqMutex tutulurken (irq_locks_held > 0) SleepMutex alinamaz!"
+            );
+        }
         // 1. Kısa süreli spin
         let mut spins = 0;
         while spins < 32 {

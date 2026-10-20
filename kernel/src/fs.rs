@@ -492,8 +492,8 @@ pub struct DirectoryEntry {
 
 const _: () = assert!(core::mem::size_of::<DirectoryEntry>() == 32);
 
-pub static VFS: spin::Lazy<Mutex<FsNode>> = spin::Lazy::new(|| {
-    Mutex::new(FsNode::Directory {
+pub static VFS: spin::Lazy<crate::sync::SleepMutex<FsNode>> = spin::Lazy::new(|| {
+    crate::sync::SleepMutex::new(FsNode::Directory {
         name: "/".to_string(),
         children: Vec::new(),
     })
