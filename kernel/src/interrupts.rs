@@ -223,6 +223,12 @@ extern "x86-interrupt" fn general_protection_fault_handler(
         recover_user_fault(&stack, 0, &alloc::format!("#GP err={:#x}", error_code));
     }
     serial_println!("[PANIC] GPF (error={:#x}) rip={:#x} cs={:#x} rsp={:#x}", error_code, stack.instruction_pointer.as_u64(), stack.code_segment.0, stack.stack_pointer.as_u64());
+    let rsp_ptr = stack.stack_pointer.as_u64() as *const u64;
+    unsafe {
+        for i in 0..10 {
+            serial_println!("  rsp[{:+3}] = {:#018x}", (i as isize - 2) * 8, *rsp_ptr.offset(i as isize - 2));
+        }
+    }
     loop { x86_64::instructions::hlt(); }
 }
 

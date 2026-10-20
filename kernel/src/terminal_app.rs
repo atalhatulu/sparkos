@@ -519,9 +519,9 @@ pub fn clear_surface(surface_ptr: *mut u32, w: u32, h: u32, color: u32) {
 
 pub fn terminal_machine_code() -> [u8; 16] {
     [
-        0xB8, 0x09, 0x00, 0x00, 0x00, // mov eax, 9 (SYS_YIELD)
-        0xCD, 0x80,                   // int 0x80
-        0xEB, 0xF7,                   // jmp short back to mov eax, 9
+        0xB8, 0x09, 0x00, 0x00, 0x00, // mov eax, 9 (SYS_YIELD) - 5 bayt
+        0xCD, 0x80,                   // int 0x80               - 2 bayt
+        0xEB, 0xF7,                   // jmp -9 (0xF7) -> 9 - 9 = 0
         0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
     ]
 }

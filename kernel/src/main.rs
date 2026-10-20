@@ -382,6 +382,7 @@ extern "C" fn boot_orchestrator() {
         let _ = crate::task::process::spawn_desktop_v1_apps();
         crate::wm::WM.lock().mark_full_damage();
         crate::serial_println!("[DESKTOP] Auto-booted SparkOS GUI Desktop Environment.");
+        crate::task::process::dump_process_stacks();
     }
     #[cfg(not(feature = "legacy-desktop"))]
     {

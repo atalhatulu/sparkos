@@ -980,6 +980,8 @@ extern "C" fn switch_context(current: *mut RegisterContext, next: *const Registe
             "lea rbx, [rsp + 8]",
             "mov [rdi + 48], rbx", // ctx.rsp
             "mov [rdi + 56], rax", // ctx.rip (instruction after the call)
+            "mov rax, cr3",
+            "mov [rdi + 64], rax", // ctx.cr3
             // Restore registers from *next (rsi).
             "mov rbx, [rsi + 0]",
             "mov rbp, [rsi + 8]",
@@ -1024,8 +1026,10 @@ extern "C" fn jump_to_initial(next: *const RegisterContext) -> ! {
             "jz 1f",
             "mov cr3, rax",
             "1:",
-            "mov rsp, [rdi + 48]",
-            "jmp qword ptr [rdi + 56]",
+            "mov rdx, [rdi + 48]",
+            "mov rcx, [rdi + 56]",
+            "mov rsp, rdx",
+            "jmp rcx",
         )
 }
 
@@ -1515,6 +1519,14 @@ pub fn wake_one(wait_queue: &WaitQueue) -> Option<u64> {
     wait_queue.wake_one(&mut s)
 }
 
+pub fn dump_process_stacks() {
+    let s = SCHEDULER.lock();
+    for (pid, p) in s.table.iter() {
+        let top = p.kernel_stack.as_ptr() as u64 + p.kernel_stack.len() as u64;
+        crate::serial_println!("[STACK-MAP] pid={} name='{}' base={:#x} top={:#x}", pid, p.name, p.kernel_stack.as_ptr() as u64, top);
+    }
+}
+
 pub fn wake_all(wait_queue: &WaitQueue) -> usize {
     let mut s = SCHEDULER.lock();
     wait_queue.wake_all(&mut s)
@@ -1710,7 +1722,6 @@ fn schedule_internal(mut s: crate::sync::IrqGuard<'static, Scheduler>, hint_next
                 sync_iopb_for_process_for_cpu(cpu_id, ports);
                 arm_quantum();
                 let next_raw = s.table.get(&pid).map(|p| &p.ctx as *const RegisterContext).unwrap_or(core::ptr::null());
-                crate::ktrace::log_trace(crate::klog::LogLevel::Debug, format_args!("PROC_SWITCH next={}", pid));
                 (cur_raw.unwrap_or(core::ptr::null_mut()), next_raw, prev_pid)
             }
             None => {
@@ -1910,6 +1921,7 @@ pub fn exit_current() -> ! {
                     p.on_cpu = Some(cpu_id);
                     p.check_stack_canary();
                     crate::gdt::set_tss_rsp0_for_cpu(cpu_id, p.kernel_stack_top());
+                    crate::serial_println!("[EXIT_CURRENT] next pid={} rip={:#x} rsp={:#x}", pid, p.ctx.rip, p.ctx.rsp);
                 }
                 let ports = s.table.get(&pid).and_then(|p| p.allowed_ports);
                 sync_iopb_for_process_for_cpu(cpu_id, ports);
@@ -1922,6 +1934,7 @@ pub fn exit_current() -> ! {
                 if let Some(p) = s.table.get(&0) {
                     p.check_stack_canary();
                     crate::gdt::set_tss_rsp0_for_cpu(cpu_id, p.kernel_stack_top());
+                    crate::serial_println!("[EXIT_CURRENT] next idle pid=0 rip={:#x} rsp={:#x}", p.ctx.rip, p.ctx.rsp);
                 }
                 &s.table[&0].ctx as *const RegisterContext
             }
