@@ -2107,9 +2107,8 @@ pub fn dispatch_compositor_request_for_caller(
             else {
                 return CompositorResponse::err(spark_abi::errno::EINVAL as u32);
             };
-            match crate::surface::create_surface_for_pid(caller_pid, req.width, req.height) {
-                Ok(sid) => {
-                    let vaddr = crate::surface::USER_SURFACE_BASE;
+            match crate::surface::create_surface_for_pid_with_vma(caller_pid, req.width, req.height) {
+                Ok((sid, vaddr)) => {
                     CompositorResponse::ok_surface(sid as u32, vaddr, size)
                 }
                 Err(_) => CompositorResponse::err(spark_abi::errno::ENOMEM as u32),

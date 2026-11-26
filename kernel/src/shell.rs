@@ -552,17 +552,14 @@ impl Shell {
             }
             "ifconfig" => {
                 w.set_color(Color::LightCyan, Color::Black);
-                unsafe {
-                    if let Some(ref dev) = crate::rtl8139::RTL8139_DEV {
-                        let mac = dev.get_mac_address();
-                        writeln!(w, "eth0: Realtek RTL8139 Fast Ethernet").unwrap();
-                        writeln!(w, "      MAC Adresi: {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", 
-                                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]).unwrap();
-                        writeln!(w, "      Durum: AKTIF, Baglanti Bekleniyor...").unwrap();
-                    } else {
-                        w.set_color(Color::LightRed, Color::Black);
-                        writeln!(w, "Sistemde tanimli bir Ag Karti (NIC) bulunamadi!").unwrap();
-                    }
+                if let Some(mac) = crate::rtl8139::mac_address() {
+                    writeln!(w, "eth0: Realtek RTL8139 Fast Ethernet").unwrap();
+                    writeln!(w, "      MAC Adresi: {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", 
+                             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]).unwrap();
+                    writeln!(w, "      Durum: AKTIF, Baglanti Bekleniyor...").unwrap();
+                } else {
+                    w.set_color(Color::LightRed, Color::Black);
+                    writeln!(w, "Sistemde tanimli bir Ag Karti (NIC) bulunamadi!").unwrap();
                 }
             }
             "ping" => {
@@ -589,34 +586,27 @@ impl Shell {
 
                     let current_tick = crate::interrupts::get_tick();
                     if current_tick >= last_ping + 1000 {
-                        unsafe {
-                            if let Some(ref mut dev) = crate::rtl8139::RTL8139_DEV {
-                                let mac = dev.get_mac_address();
-                                let packet = crate::net::create_ping_packet(mac, sequence_num);
-                                dev.send_packet(&packet);
-                                ping_count += 1;
-                            } else {
-                                let mut w = WRITE_LOCK.lock();
-                                w.set_color(Color::LightRed, Color::Black);
-                                writeln!(w, "Ag Karti bulunamadi. PING atilamiyor!").unwrap();
-                                break;
-                            }
+                        if let Some(mac) = crate::rtl8139::mac_address() {
+                            let packet = crate::net::create_ping_packet(mac, sequence_num);
+                            crate::rtl8139::send_packet(&packet);
+                            ping_count += 1;
+                        } else {
+                            let mut w = WRITE_LOCK.lock();
+                            w.set_color(Color::LightRed, Color::Black);
+                            writeln!(w, "Ag Karti bulunamadi. PING atilamiyor!").unwrap();
+                            break;
                         }
                         last_ping = current_tick;
                         sequence_num += 1;
                     }
 
-                    unsafe {
-                        if let Some(ref mut dev) = crate::rtl8139::RTL8139_DEV {
-                            if let Some(packet) = dev.poll_rx() {
-                                if packet.len() >= 42 && packet[14] == 0x45 && packet[23] == 0x01 && packet[34] == 0x00 {
-                                    let icmp_seq = ((packet[38] as u16) << 8) | (packet[39] as u16);
-                                    let ttl = packet[22];
-                                    let mut w = WRITE_LOCK.lock();
-                                    w.set_color(Color::LightGreen, Color::Black);
-                                    writeln!(w, "64 bytes from 8.8.8.8: icmp_seq={} ttl={}", icmp_seq, ttl).unwrap();
-                                }
-                            }
+                    if let Some(packet) = crate::rtl8139::poll_rx() {
+                        if packet.len() >= 42 && packet[14] == 0x45 && packet[23] == 0x01 && packet[34] == 0x00 {
+                            let icmp_seq = ((packet[38] as u16) << 8) | (packet[39] as u16);
+                            let ttl = packet[22];
+                            let mut w = WRITE_LOCK.lock();
+                            w.set_color(Color::LightGreen, Color::Black);
+                            writeln!(w, "64 bytes from 8.8.8.8: icmp_seq={} ttl={}", icmp_seq, ttl).unwrap();
                         }
                     }
 
@@ -744,32 +734,29 @@ impl Shell {
                 let tx_id = (crate::interrupts::get_tick() & 0xFFFF) as u16;
                 let mut success = false;
                 
-                unsafe {
-                    if let Some(ref mut dev) = crate::rtl8139::RTL8139_DEV {
-                        let mac = dev.get_mac_address();
-                        let packet = crate::net::create_dns_query_packet(mac, domain, tx_id);
-                        dev.send_packet(&packet);
-                        
-                        let start_tick = crate::interrupts::get_tick();
-                        while crate::interrupts::get_tick() < start_tick + 3000 {
-                            if let Some(rx_packet) = dev.poll_rx() {
-                                if let Some(ips) = crate::net::parse_dns_response(&rx_packet, tx_id) {
-                                    let mut w = x86_64::instructions::interrupts::without_interrupts(|| WRITE_LOCK.lock());
-                                    if ips.is_empty() {
-                                        w.set_color(Color::Yellow, Color::Black);
-                                        writeln!(w, "DNS Yaniti: Kayit bulunamadi.").unwrap();
-                                    } else {
-                                        w.set_color(Color::LightGreen, Color::Black);
-                                        for ip in ips {
-                                            writeln!(w, "{} has address {}.{}.{}.{}", domain, ip[0], ip[1], ip[2], ip[3]).unwrap();
-                                        }
+                if let Some(mac) = crate::rtl8139::mac_address() {
+                    let packet = crate::net::create_dns_query_packet(mac, domain, tx_id);
+                    crate::rtl8139::send_packet(&packet);
+                    
+                    let start_tick = crate::interrupts::get_tick();
+                    while crate::interrupts::get_tick() < start_tick + 3000 {
+                        if let Some(rx_packet) = crate::rtl8139::poll_rx() {
+                            if let Some(ips) = crate::net::parse_dns_response(&rx_packet, tx_id) {
+                                let mut w = x86_64::instructions::interrupts::without_interrupts(|| WRITE_LOCK.lock());
+                                if ips.is_empty() {
+                                    w.set_color(Color::Yellow, Color::Black);
+                                    writeln!(w, "DNS Yaniti: Kayit bulunamadi.").unwrap();
+                                } else {
+                                    w.set_color(Color::LightGreen, Color::Black);
+                                    for ip in ips {
+                                        writeln!(w, "{} has address {}.{}.{}.{}", domain, ip[0], ip[1], ip[2], ip[3]).unwrap();
                                     }
-                                    success = true;
-                                    break;
                                 }
+                                success = true;
+                                break;
                             }
-                            crate::task::process::sleep_ms(10);
                         }
+                        crate::task::process::sleep_ms(10);
                     }
                 }
                 

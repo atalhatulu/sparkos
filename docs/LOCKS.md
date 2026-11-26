@@ -52,6 +52,7 @@ Seviye 7: Çizelgeleyici ve İş Parçacığı Tablosu (SCHEDULER - YAPRAK KİL�
 | `VFS` | `src/fs.rs` | `SleepMutex<FsNode>` | Hayır | Dosya sistemi işlemleri | 3 | **SleepMutex (IF=1)** |
 | `BLOCK_CACHE` | `src/fs.rs` | `IrqMutex<BlockCache>` | Hayır | Disk blok önbelleği | 3 | Standart |
 | `DATA_DRIVE` | `src/ata.rs` | `IrqMutex<AtaDrive>` | Hayır | ATA PIO disk okuma/yazma | 3 | Standart |
+| `RTL8139_DEV` | `src/rtl8139.rs` | `IrqMutex<Option<Rtl8139>>` | Hayır | NIC TX/RX/MAC erişimi (kısa süreli, callback dışı) | 3 | Standart (`IrqMutex`) |
 | `MOUSE` | `src/mouse.rs` | `IrqMutex<MouseState>` | Evet (Mouse IRQ 12) | Mouse interrupt işleme | 3 | **ZORUNLU (IrqMutex)** |
 | `CURSOR` | `src/cursor.rs` | `IrqMutex<CursorState>` | Evet (Mouse IRQ 12) | Mouse imleç koordinat güncellemesi | 3 | **ZORUNLU (IrqMutex)** |
 | `ENDPOINTS` | `src/ipc.rs` | `IrqMutex<BTreeMap<..>>` | Evet (Syscall / IRQ notify) | IPC send, recv, endpoint create | 4 | **ZORUNLU (IrqMutex)** |

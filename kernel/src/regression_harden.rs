@@ -307,8 +307,50 @@ fn test_fd_open_close_rights_and_stdio_reservation() {
     serial_println!("[REGRESSION] PASS Harden sys_open->close DESTROY rights and fd >= 3 reservation");
 }
 
+fn test_cow_nx_and_map_user_phys_bounds() {
+    use x86_64::structures::paging::{PageTableFlags, PhysFrame};
+    use x86_64::PhysAddr;
+
+    let baseline = memory::get_memory_stats().0;
+    let cr3 = memory::clone_active_cr3().expect("harden CR3");
+    process::set_preemption_enabled(false);
+    let pid = process::create_user_process(
+        "harden-cow-nx",
+        memory::USER_ADDR_BASE,
+        memory::USER_STACK_TOP,
+        cr3,
+        crate::gdt::GDT.1.user_code_selector.0,
+        crate::gdt::GDT.1.user_data_selector.0,
+    );
+    process::remove_process_from_ready(pid);
+    process::set_preemption_enabled(true);
+    let user_va = memory::USER_ADDR_BASE + 0x30_000;
+
+    // 1. CoW fault must remap writable page with NO_EXECUTE (never RWX)
+    assert!(memory::map_user_page_in_cr3(cr3, user_va, false).is_ok());
+    let old_pa = memory::translate_page_in_cr3(cr3, user_va).expect("mapped user page");
+    memory::register_cow_page(cr3, user_va, old_pa);
+    assert!(memory::handle_cow_fault(cr3, user_va).is_ok());
+    let flags = memory::page_flags_in_cr3(cr3, user_va).expect("CoW remapped flags");
+    assert!(flags.contains(PageTableFlags::WRITABLE), "CoW page must be WRITABLE");
+    assert!(flags.contains(PageTableFlags::USER_ACCESSIBLE), "CoW page must be USER_ACCESSIBLE");
+    assert!(flags.contains(PageTableFlags::NO_EXECUTE), "CoW page must have NO_EXECUTE (no RWX)");
+
+    // 2. map_user_phys_range_in_cr3 rejects below USER_ADDR_BASE, overflow, and already-mapped VA
+    assert!(memory::map_user_phys_range_in_cr3(cr3, 0x1000, PhysAddr::new(0x1000), 1, true).is_err());
+    assert!(memory::map_user_phys_range_in_cr3(cr3, memory::USER_ADDR_LIMIT - 4096, PhysAddr::new(0x1000), 2, true).is_err());
+    assert!(memory::map_user_phys_range_in_cr3(cr3, user_va, PhysAddr::new(0x1000), 1, true).is_err());
+
+    dispose_headless(pid);
+    // old_pa was unmapped by handle_cow_fault (shared CoW origin); free it here to keep frame baseline exact.
+    memory::user_free_frame(PhysFrame::containing_address(old_pa));
+    assert_eq!(memory::get_memory_stats().0, baseline, "cow_nx harden test leaked frames");
+    serial_println!("[REGRESSION] PASS Harden CoW NO_EXECUTE & map_user_phys_range bounds");
+}
+
 pub fn run() {
     test_caller_identity_and_dispatchers();
     test_sec_mem_page_end_cstr_and_negative_paths();
     test_fd_open_close_rights_and_stdio_reservation();
+    test_cow_nx_and_map_user_phys_bounds();
 }

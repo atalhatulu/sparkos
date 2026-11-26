@@ -1903,6 +1903,8 @@ pub fn exit_current() -> ! {
 
     x86_64::instructions::interrupts::disable();
     let mut killed_pid = None;
+    let mut exited_pid = None;
+    let mut next_log: Option<(bool, u64, u64, u64)> = None;
     let next_ctx: *const RegisterContext = {
         let mut s = SCHEDULER.lock();
         if let Some(pid) = s.current_for_cpu(cpu_id) {
@@ -1910,7 +1912,7 @@ pub fn exit_current() -> ! {
                 p.state = ProcessState::Terminated;
                 p.exited = true;
                 p.on_cpu = None;
-                crate::ktrace::log_trace(crate::klog::LogLevel::Info, format_args!("PROC_EXIT pid={}", pid));
+                exited_pid = Some(pid);
                 p.allowed_ports = None;
                 (p.parent_pid, p.is_user)
             } else {
@@ -1942,7 +1944,7 @@ pub fn exit_current() -> ! {
                     p.on_cpu = Some(cpu_id);
                     p.check_stack_canary();
                     crate::gdt::set_tss_rsp0_for_cpu(cpu_id, p.kernel_stack_top());
-                    crate::serial_println!("[EXIT_CURRENT] next pid={} rip={:#x} rsp={:#x}", pid, p.ctx.rip, p.ctx.rsp);
+                    next_log = Some((false, pid, p.ctx.rip, p.ctx.rsp));
                 }
                 let ports = s.table.get(&pid).and_then(|p| p.allowed_ports);
                 sync_iopb_for_process_for_cpu(cpu_id, ports);
@@ -1955,12 +1957,22 @@ pub fn exit_current() -> ! {
                 if let Some(p) = s.table.get(&0) {
                     p.check_stack_canary();
                     crate::gdt::set_tss_rsp0_for_cpu(cpu_id, p.kernel_stack_top());
-                    crate::serial_println!("[EXIT_CURRENT] next idle pid=0 rip={:#x} rsp={:#x}", p.ctx.rip, p.ctx.rsp);
+                    next_log = Some((true, 0, p.ctx.rip, p.ctx.rsp));
                 }
                 &s.table[&0].ctx as *const RegisterContext
             }
         }
     };
+    if let Some(epid) = exited_pid {
+        crate::ktrace::log_trace(crate::klog::LogLevel::Info, format_args!("PROC_EXIT pid={}", epid));
+    }
+    if let Some((is_idle, npid, nrip, nrsp)) = next_log {
+        if is_idle {
+            crate::serial_println!("[EXIT_CURRENT] next idle pid=0 rip={:#x} rsp={:#x}", nrip, nrsp);
+        } else {
+            crate::serial_println!("[EXIT_CURRENT] next pid={} rip={:#x} rsp={:#x}", npid, nrip, nrsp);
+        }
+    }
     if let Some(kpid) = killed_pid {
         crate::task::KILLED_PROCESSES.lock().push(kpid);
     }
@@ -1985,6 +1997,19 @@ pub fn current_is_user_process() -> bool {
 pub fn current_process_info() -> Option<(u64, String)> {
     let s = SCHEDULER.lock();
     s.current().and_then(|pid| s.table.get(&pid)).map(|p| (p.pid, p.name.clone()))
+}
+
+/// Heap-allocation-free snapshot of the current running process pid + name
+/// in a stack `[u8; 32]` buffer (safe in exception handlers under `SCHEDULER`).
+pub fn current_process_info_noalloc() -> Option<(u64, [u8; 32], usize)> {
+    let s = SCHEDULER.lock();
+    s.current().and_then(|pid| s.table.get(&pid)).map(|p| {
+        let mut buf = [0u8; 32];
+        let bytes = p.name.as_bytes();
+        let len = bytes.len().min(buf.len());
+        buf[..len].copy_from_slice(&bytes[..len]);
+        (p.pid, buf, len)
+    })
 }
 
 /// `fork_current` — duplicate the calling process.

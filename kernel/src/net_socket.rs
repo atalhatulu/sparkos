@@ -163,14 +163,11 @@ fn initial_seq(last_fd: usize) -> u32 {
 /// Drain a bounded number of frames, routing each to ARP or the IP/TCP path.
 /// Used by the blocking handshake to collect the peer's SYN-ACK.
 fn pump_rx(max_frames: usize) {
-    unsafe {
-        if let Some(ref mut dev) = crate::rtl8139::RTL8139_DEV {
-            for _ in 0..max_frames {
-                if let Some(packet) = dev.poll_rx() {
-                    crate::net::handle_incoming_frame(&packet);
-                }
-            }
-        }
+    for _ in 0..max_frames {
+        let Some(packet) = crate::rtl8139::poll_rx() else {
+            break;
+        };
+        crate::net::handle_incoming_frame(&packet);
     }
 }
 
