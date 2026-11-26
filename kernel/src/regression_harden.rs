@@ -1,0 +1,314 @@
+//! Phase 3 kernel hardening regression suite (QEMU `kernel-regression` feature).
+
+use crate::{memory, serial_println};
+use crate::task::process;
+
+fn dispose_headless(pid: u64) {
+    #[cfg(feature = "legacy-desktop")]
+    crate::surface::cleanup_surfaces_for_pid(pid);
+    process::release_process_address_space(pid);
+    let mut sched = process::SCHEDULER.lock();
+    if let Some(proc) = sched.get_process_mut(pid) {
+        crate::cap::destroy_process_cspace(&mut proc.cap_table);
+    }
+    sched.purge_pid(pid);
+    crate::task::PROCESS_LIST.lock().remove(&pid);
+}
+
+fn test_caller_identity_and_dispatchers() {
+    use crate::wm::{
+        dispatch_compositor_request_for_caller, CompositorRequest,
+        COMP_OP_CREATE_SURFACE, COMP_OP_CREATE_WINDOW, COMP_OP_DESTROY_WINDOW,
+        COMP_OP_FOCUS_WINDOW, COMP_OP_MOVE_WINDOW,
+    };
+    use crate::service::{ServiceManager, ServiceRequest, SVC_OP_READY, SVC_OP_REGISTER};
+    use crate::input::{
+        dispatch_input_request_for_caller, InputRequest, INPUT_OP_POLL_EVENT, INPUT_OP_SEND_EVENT,
+    };
+    use crate::fs::{dispatch_fs_request, FsRequest, FS_OP_READ};
+    use crate::net_socket::{dispatch_net_request, NetRequest, NET_OP_CLOSE, NET_OP_SOCKET};
+
+    // 1. Compositor dispatcher: caller_pid != req.client_pid -> EPERM
+    let mut req_spoof = CompositorRequest::new_create_surface(42, 64, 64);
+    let resp_spoof = dispatch_compositor_request_for_caller(99, &req_spoof);
+    assert_eq!(resp_spoof.status, spark_abi::errno::EPERM as u32);
+
+    // 2. Compositor: FOCUS_WINDOW / MOVE_WINDOW / DESTROY_WINDOW error & owner checks
+    let cr3 = memory::clone_active_cr3().expect("harden compositor CR3");
+    process::set_preemption_enabled(false);
+    let owner_pid = process::create_user_process(
+        "harden-comp",
+        memory::USER_ADDR_BASE,
+        memory::USER_STACK_TOP,
+        cr3,
+        crate::gdt::GDT.1.user_code_selector.0,
+        crate::gdt::GDT.1.user_data_selector.0,
+    );
+    process::remove_process_from_ready(owner_pid);
+    process::set_preemption_enabled(true);
+    let other_pid = owner_pid + 1;
+    req_spoof = CompositorRequest::new_create_surface(owner_pid, 64, 64);
+    let resp_s = dispatch_compositor_request_for_caller(owner_pid, &req_spoof);
+    assert!(resp_s.is_ok());
+
+    let req_w = CompositorRequest::new_create_window(owner_pid, resp_s.surface_id, 10, 10, 64, 64);
+    let resp_w = dispatch_compositor_request_for_caller(owner_pid, &req_w);
+    assert!(resp_w.is_ok());
+    let wid = resp_w.window_id;
+
+    // Non-owner cannot focus, move, or destroy window
+    let mut req_focus = CompositorRequest::empty();
+    req_focus.opcode = COMP_OP_FOCUS_WINDOW;
+    req_focus.client_pid = other_pid;
+    req_focus.window_id = wid;
+    assert_eq!(
+        dispatch_compositor_request_for_caller(other_pid, &req_focus).status,
+        spark_abi::errno::EPERM as u32
+    );
+
+    // Focus nonexistent window -> ENOENT
+    req_focus.client_pid = owner_pid;
+    req_focus.window_id = 0xDEAD_BEEF;
+    assert_eq!(
+        dispatch_compositor_request_for_caller(owner_pid, &req_focus).status,
+        spark_abi::errno::ENOENT as u32
+    );
+
+    // Owner focus succeeds
+    req_focus.window_id = wid;
+    assert!(dispatch_compositor_request_for_caller(owner_pid, &req_focus).is_ok());
+
+    // Move by wrong owner -> EPERM (not silently swallowed)
+    let mut req_move = CompositorRequest::empty();
+    req_move.opcode = COMP_OP_MOVE_WINDOW;
+    req_move.client_pid = other_pid;
+    req_move.window_id = wid;
+    assert_eq!(
+        dispatch_compositor_request_for_caller(other_pid, &req_move).status,
+        spark_abi::errno::EPERM as u32
+    );
+
+    // Destroy by wrong owner -> EPERM
+    let mut req_dest = CompositorRequest::empty();
+    req_dest.opcode = COMP_OP_DESTROY_WINDOW;
+    req_dest.client_pid = other_pid;
+    req_dest.window_id = wid;
+    assert_eq!(
+        dispatch_compositor_request_for_caller(other_pid, &req_dest).status,
+        spark_abi::errno::EPERM as u32
+    );
+
+    // Cleanup by real owner
+    req_dest.client_pid = owner_pid;
+    assert!(dispatch_compositor_request_for_caller(owner_pid, &req_dest).is_ok());
+
+    // Ensure non-existent destroy returns ENOENT
+    assert_eq!(
+        dispatch_compositor_request_for_caller(owner_pid, &req_dest).status,
+        spark_abi::errno::ENOENT as u32
+    );
+    dispose_headless(owner_pid);
+
+    // 3. ServiceManager dispatcher: caller_pid != req.client_pid -> EPERM,
+    //    live service overwrite -> EPERM, READY by non-owner -> EPERM
+    let mut mgr = ServiceManager::new();
+    let mut reg_req = ServiceRequest::empty();
+    reg_req.opcode = SVC_OP_REGISTER;
+    reg_req.client_pid = 100;
+    reg_req.extra = 7;
+    reg_req.set_name("harden_svc");
+
+    // Spoofed caller
+    let (r_spoof, _) = mgr.dispatch_request_for_caller(101, &reg_req, None);
+    assert_eq!(r_spoof.status, spark_abi::errno::EPERM as u32);
+
+    // Legitimate register
+    let (r_ok, _) = mgr.dispatch_request_for_caller(100, &reg_req, None);
+    assert!(r_ok.is_ok());
+
+    // Another pid cannot hijack live service
+    let mut hijack_req = ServiceRequest::empty();
+    hijack_req.opcode = SVC_OP_REGISTER;
+    hijack_req.client_pid = 200;
+    hijack_req.extra = 9;
+    hijack_req.set_name("harden_svc");
+    let (r_hijack, _) = mgr.dispatch_request_for_caller(200, &hijack_req, None);
+    assert_eq!(r_hijack.status, spark_abi::errno::EPERM as u32);
+
+    // Non-owner cannot mark READY
+    let mut ready_req = ServiceRequest::empty();
+    ready_req.opcode = SVC_OP_READY;
+    ready_req.client_pid = 200;
+    ready_req.set_name("harden_svc");
+    let (r_ready_bad, _) = mgr.dispatch_request_for_caller(200, &ready_req, None);
+    assert_eq!(r_ready_bad.status, spark_abi::errno::EPERM as u32);
+
+    // Owner READY succeeds
+    ready_req.client_pid = 100;
+    let (r_ready_ok, _) = mgr.dispatch_request_for_caller(100, &ready_req, None);
+    assert!(r_ready_ok.is_ok());
+
+    // 4. Input dispatcher caller-identity EPERM
+    let mut in_req = InputRequest::empty();
+    in_req.opcode = INPUT_OP_SEND_EVENT;
+    in_req.client_pid = 100;
+    assert_eq!(
+        dispatch_input_request_for_caller(101, &in_req).status,
+        spark_abi::errno::EPERM as u32
+    );
+    in_req.opcode = INPUT_OP_POLL_EVENT;
+    assert_eq!(
+        dispatch_input_request_for_caller(101, &in_req).status,
+        spark_abi::errno::EPERM as u32
+    );
+
+    // 5. FS dispatcher overflow-safe read
+    let mut fs_req = FsRequest::empty();
+    fs_req.opcode = FS_OP_READ;
+    fs_req.set_path("/etc/hostname");
+    fs_req.offset = 1;
+    fs_req.length = u64::MAX;
+    let (fs_resp, _) = dispatch_fs_request(&fs_req, None);
+    assert!(fs_resp.is_ok());
+
+    // 6. Net dispatcher invalid proto and invalid close
+    let mut net_bad_proto = NetRequest::empty();
+    net_bad_proto.opcode = NET_OP_SOCKET;
+    net_bad_proto.proto = 9999;
+    assert_eq!(
+        dispatch_net_request(&net_bad_proto, None).0.status,
+        spark_abi::errno::EINVAL as u32
+    );
+    let mut net_bad_close = NetRequest::empty();
+    net_bad_close.opcode = NET_OP_CLOSE;
+    net_bad_close.socket_id = 0xBEEF;
+    assert_eq!(
+        dispatch_net_request(&net_bad_close, None).0.status,
+        spark_abi::errno::EBADF as u32
+    );
+
+    let _ = COMP_OP_CREATE_SURFACE;
+    let _ = COMP_OP_CREATE_WINDOW;
+    serial_println!("[REGRESSION] PASS Harden caller-identity EPERM and IPC dispatcher validation");
+}
+
+fn test_sec_mem_page_end_cstr_and_negative_paths() {
+    let baseline = memory::get_memory_stats().0;
+
+    // Negative paths (kernel CR3 active)
+    assert!(crate::sec_mem::read_user_cstr(0, 256).is_err());
+    assert!(crate::sec_mem::read_user_cstr(0xFFFF_8000_0000_0000, 256).is_err());
+    assert!(crate::sec_mem::read_user_cstr(memory::USER_ADDR_BASE, 0).is_err());
+
+    let mut tmp = [0u8; 8];
+    assert!(crate::sec_mem::copy_from_user(0, &mut tmp).is_err());
+    assert!(crate::sec_mem::copy_from_user(0xFFFF_8000_0000_0000, &mut tmp).is_err());
+    assert!(crate::sec_mem::copy_to_user(0, &tmp).is_err());
+    assert!(crate::sec_mem::copy_to_user(0xFFFF_8000_0000_0000, &tmp).is_err());
+
+    // Positive + boundary test with a real mapped user page in an isolated CR3
+    let cr3 = memory::clone_active_cr3().expect("harden CR3");
+    process::set_preemption_enabled(false);
+    let pid = process::create_user_process(
+        "harden-secmem",
+        memory::USER_ADDR_BASE,
+        memory::USER_STACK_TOP,
+        cr3,
+        crate::gdt::GDT.1.user_code_selector.0,
+        crate::gdt::GDT.1.user_data_selector.0,
+    );
+    process::remove_process_from_ready(pid);
+    process::set_preemption_enabled(true);
+
+    let user_va = memory::USER_ADDR_BASE + 0x20_000;
+    assert!(memory::map_user_page_in_cr3(cr3, user_va, true).is_ok());
+    let pa = memory::translate_page_in_cr3(cr3, user_va).expect("mapped user page");
+
+    // Put "ok\0" in the last 3 bytes of the page; next page (user_va + 4096) is unmapped.
+    let phys_off = unsafe { crate::memory::PHYS_OFFSET };
+    unsafe {
+        let base = (phys_off + pa.as_u64()) as *mut u8;
+        core::ptr::write_volatile(base.add(4093), b'o');
+        core::ptr::write_volatile(base.add(4094), b'k');
+        core::ptr::write_volatile(base.add(4095), 0);
+    }
+
+    let (prev_frame, prev_flags) = x86_64::registers::control::Cr3::read();
+    unsafe {
+        x86_64::registers::control::Cr3::write(
+            x86_64::structures::paging::PhysFrame::containing_address(x86_64::PhysAddr::new(cr3)),
+            x86_64::registers::control::Cr3Flags::empty(),
+        );
+    }
+
+    let cstr_res = crate::sec_mem::read_user_cstr(user_va + 4093, 256);
+    assert_eq!(cstr_res.as_deref(), Ok("ok"));
+
+    // Unterminated string running into unmapped next page must return Err without faulting
+    unsafe {
+        let base = (phys_off + pa.as_u64()) as *mut u8;
+        core::ptr::write_volatile(base.add(4095), b'!');
+    }
+    assert!(crate::sec_mem::read_user_cstr(user_va + 4093, 256).is_err());
+
+    // copy_to_user + copy_from_user roundtrip on the mapped user page
+    assert!(crate::sec_mem::copy_to_user(user_va, b"spark").is_ok());
+    let mut readback = [0u8; 5];
+    assert!(crate::sec_mem::copy_from_user(user_va, &mut readback).is_ok());
+    assert_eq!(&readback, b"spark");
+
+    unsafe {
+        x86_64::registers::control::Cr3::write(prev_frame, prev_flags);
+    }
+
+    dispose_headless(pid);
+    assert_eq!(memory::get_memory_stats().0, baseline, "sec_mem harden test leaked frames");
+    serial_println!("[REGRESSION] PASS Harden sec_mem read_user_cstr page-end & copy_from/to_user");
+}
+
+fn test_fd_open_close_rights_and_stdio_reservation() {
+    use crate::cap::{self, CapError, ObjectKind, Rights};
+    use crate::fd::FdTable;
+    use crate::syscall_cap::{
+        check_fd_access_in_table, close_fd_in_table, grant_fd_in_table, seed_stdio,
+    };
+
+    // 1. Pure cap helpers: sys_open grants READ|WRITE|DESTROY so close succeeds
+    let mut table = alloc::vec::Vec::new();
+    seed_stdio(&mut table).unwrap();
+
+    let obj = cap::create_object(ObjectKind::Fd).unwrap();
+    let open_rights = Rights::READ | Rights::WRITE | Rights::DESTROY;
+    grant_fd_in_table(&mut table, 3, obj, open_rights).unwrap();
+
+    assert!(check_fd_access_in_table(&table, 3, Rights::READ).is_ok());
+    assert!(check_fd_access_in_table(&table, 3, Rights::WRITE).is_ok());
+    assert!(check_fd_access_in_table(&table, 3, Rights::DESTROY).is_ok());
+
+    close_fd_in_table(&mut table, 3).unwrap();
+    assert!(matches!(
+        check_fd_access_in_table(&table, 3, Rights::READ),
+        Err(CapError::NotFound)
+    ));
+    let _ = cap::close(obj);
+
+    // 2. FdTable::open must never return 0..=2 (stdio reserved)
+    let mut fd_table = FdTable::new();
+    let fd1 = fd_table.open("/etc/hostname", crate::fd::O_RDONLY).expect("open hostname");
+    let fd2 = fd_table.open("/etc/hostname", crate::fd::O_RDONLY).expect("open hostname 2");
+    assert!(fd1 >= 3, "allocated fd {} collided with stdio 0..=2", fd1);
+    assert!(fd2 >= 3 && fd2 != fd1);
+    fd_table.close(fd1).unwrap();
+    let fd3 = fd_table.open("/etc/hostname", crate::fd::O_RDONLY).expect("reopen");
+    assert_eq!(fd3, fd1);
+    fd_table.close(fd2).unwrap();
+    fd_table.close(fd3).unwrap();
+
+    serial_println!("[REGRESSION] PASS Harden sys_open->close DESTROY rights and fd >= 3 reservation");
+}
+
+pub fn run() {
+    test_caller_identity_and_dispatchers();
+    test_sec_mem_page_end_cstr_and_negative_paths();
+    test_fd_open_close_rights_and_stdio_reservation();
+}

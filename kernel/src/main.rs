@@ -22,6 +22,8 @@ pub mod perf_histogram;
 pub mod surface_raster;
 #[cfg(feature = "kernel-regression")]
 mod regression;
+#[cfg(feature = "kernel-regression")]
+mod regression_harden;
 pub mod allocator;
 pub mod keyboard;
 pub mod shell;

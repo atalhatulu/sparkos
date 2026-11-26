@@ -203,6 +203,7 @@ pub fn run() {
     ipc_destroy_waiter_regression();
     sleep_mutex_regression();
     iommu_slpt_map_unmap_regression();
+    crate::regression_harden::run();
 
     crate::serial_println!("[REGRESSION] ALL PASS");
 }
@@ -790,6 +791,7 @@ fn compositor_service_ipc_and_window_lifecycle_regression() {
     // 4. Move Window via IPC
     let mut req_move = CompositorRequest::empty();
     req_move.opcode = COMP_OP_MOVE_WINDOW;
+    req_move.client_pid = client_pid;
     req_move.window_id = window_id;
     req_move.x = 100;
     req_move.y = 120;

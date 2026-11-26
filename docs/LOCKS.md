@@ -77,3 +77,8 @@ Seviye 7: Çizelgeleyici ve İş Parçacığı Tablosu (SCHEDULER - YAPRAK KİL�
    Koşul kilitleri (`IrqMutex`) tutulurken `SCHEDULER.lock()` alınarak süreç `WaitQueue`'ya kaydedilir (`prepare_wait`), ardından önce `SCHEDULER`, sonra koşul kilidi bırakılır ve `schedule()` çağrılır. Bu sıra hiyerarşiye (Seviye 2/3/4 -> Seviye 7) tam uyumludur.
 3. **Assert Doğrulaması:**
    `schedule()` fonksiyonuna giriş yapıldığında `irq_locks_held() == 0` olduğu assert edilerek yaprak kilit kuralının çiğnenmediği her context switch'te matematiksel olarak doğrulanır.
+4. **İstisna (Exception) Bağlamında Kalan Heap ve Kilit Kullanımları (Faz 3 Notu):**
+   - `kernel/src/interrupts.rs` içindeki `#SS`, `#GP`, `#AC` ve `#PF` kullanıcı hatası yollarından `alloc::format!` kaldırılıp sabit boyutlu `StackBuf<96>` kullanılmıştır.
+   - Ancak `recover_user_fault()` hâlâ `crate::task::process::current_process_info()` çağrısı yapar; bu fonksiyon `SCHEDULER` (`IrqMutex`) kilidini tutarken `p.name.clone()` ile global `LockedHeap` (`spin::Mutex`, IRQ-güvensiz) üzerinde tahsisat gerçekleştirir (ardından `interrupts::enable()` ve `exit_current()` çalışır).
+   - `page_fault_handler` içindeki CoW (`CAUSED_BY_WRITE`) dalı `memory::handle_cow_fault` üzerinden `COW_PAGES` (`IrqMutex`) altında `BTreeMap` düğümü serbest bırakarak `LockedHeap`'e dokunabilir.
+   - `allocator::ALLOCATOR` (`LockedHeap`), `FD_TABLE` (`kernel/src/fd.rs`) ve `SOCKET_TABLE` (`kernel/src/net_socket.rs`) hâlâ IRQ-güvensiz `spin::Mutex` kullanmaktadır (`FD_TABLE` ve `SOCKET_TABLE` yalnızca syscall/process bağlamında alınır).
