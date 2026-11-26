@@ -1,4 +1,5 @@
 use crate::fd::FD_TABLE;
+use spark_abi::errno::{EACCES_RET, EBADF_RET, EFAULT_RET, EINVAL_RET, EIO_RET, ENOENT_RET, ENOMEM_RET};
 
 pub const SYS_OPEN: u64 = 2;
 pub const SYS_READ: u64 = 0;
@@ -8,66 +9,65 @@ pub const SYS_LSEEK: u64 = 8;
 /// Maximum accepted path length (bytes), including the trailing NUL.
 const MAX_PATH: usize = 256;
 
-/// errno for "bad address". Negative errno values are returned to the caller
-/// as their unsigned encoding.
-const EFAULT: u64 = (-14i64) as u64;
-
-/// Scans a validated user buffer for the NUL terminator, enforcing a hard cap.
-/// Returns the number of bytes up to (not including) the NUL, or `Err(EFAULT)`
-/// if no terminator is found within `max`.
-fn user_strn_len(buf: &[u8], max: usize) -> Result<usize, u64> {
-    let scan = if buf.len() < max { buf.len() } else { max };
-    for (i, &b) in buf[..scan].iter().enumerate() {
-        if b == 0 {
-            return Ok(i);
+fn read_path_cstr(path_ptr: u64) -> Result<alloc::string::String, u64> {
+    crate::sec_mem::read_user_cstr(path_ptr, MAX_PATH).map_err(|e| {
+        if e == "invalid utf-8" {
+            EINVAL_RET
+        } else {
+            EFAULT_RET
         }
+    })
+}
+
+fn map_fd_err(e: &'static str) -> u64 {
+    match e {
+        "No free fd" => ENOMEM_RET,
+        "File not found" => ENOENT_RET,
+        "Invalid fd" | "Bad fd flags for reading" | "Bad fd flags for writing" => EBADF_RET,
+        "Invalid whence" | "Invalid offset" => EINVAL_RET,
+        _ => EIO_RET,
     }
-    Err(EFAULT)
 }
 
 pub fn sys_open(path_ptr: u64, flags: u64) -> u64 {
-    // Validate the path pointer before dereferencing it: canonical, user half,
-    // bounded length, every page user-mapped. Reject with -EFAULT.
-    let path_buf = match crate::sec_mem::validate_user_ptr(path_ptr, MAX_PATH) {
-        Ok(b) => b,
-        Err(_) => {
-            crate::serial_println!("[SYSCALL] sys_open Error: invalid path pointer (EFAULT)");
-            return EFAULT;
+    let path = match read_path_cstr(path_ptr) {
+        Ok(p) => p,
+        Err(errno) => {
+            crate::serial_println!("[SYSCALL] sys_open Error: invalid path");
+            return errno;
         }
     };
 
-    let len = match user_strn_len(path_buf, MAX_PATH) {
-        Ok(l) => l,
-        Err(e) => {
-            crate::serial_println!("[SYSCALL] sys_open Error: unterminated path (EFAULT)");
-            return e;
-        }
-    };
-
-    if let Ok(path) = core::str::from_utf8(&path_buf[..len]) {
-        match FD_TABLE.lock().open(path, flags as u32) {
-            Ok(fd) => {
-                // Asama 2 (B2 provision): başarılı açılan her fd için capability
-                // kaydı oluştur ve aktif process'in cap_table'ına ekle. READ|WRITE
-                // verilir; ileride flag'lere göre daraltılabilir.
-                if fd != usize::MAX {
-                    if let Ok(cap) = crate::cap::create_object(crate::cap::ObjectKind::Fd) {
-                        let _ = crate::syscall_cap::add_fd_to_current(
-                            fd as u32,
-                            cap,
-                            crate::cap::Rights(3), // READ|WRITE
-                        );
-                    }
+    match FD_TABLE.lock().open(&path, flags as u32) {
+        Ok(fd) => {
+            // Asama 2 (B2 provision): başarılı açılan her fd için capability
+            // kaydı oluştur ve aktif process'in cap_table'ına ekle.
+            // SYS_CLOSE Rights::DESTROY (128) gerektirdiği için READ|WRITE|DESTROY verilir.
+            let cap = match crate::cap::create_object(crate::cap::ObjectKind::Fd) {
+                Ok(c) => c,
+                Err(_) => {
+                    let _ = FD_TABLE.lock().close(fd);
+                    return ENOMEM_RET;
                 }
-                fd as u64
+            };
+            let rights = crate::cap::Rights::READ
+                | crate::cap::Rights::WRITE
+                | crate::cap::Rights::DESTROY;
+            if let Err(e) = crate::syscall_cap::add_fd_to_current(fd as u32, cap, rights) {
+                let _ = crate::cap::close(cap);
+                let _ = FD_TABLE.lock().close(fd);
+                return match e {
+                    crate::cap::CapError::Exhausted => ENOMEM_RET,
+                    crate::cap::CapError::NotFound => EBADF_RET,
+                    _ => EACCES_RET,
+                };
             }
-            Err(e) => {
-                crate::serial_println!("[SYSCALL] sys_open Error: {}", e);
-                u64::MAX
-            }
+            fd as u64
         }
-    } else {
-        u64::MAX
+        Err(e) => {
+            crate::serial_println!("[SYSCALL] sys_open Error: {}", e);
+            map_fd_err(e)
+        }
     }
 }
 
@@ -78,7 +78,7 @@ pub fn sys_read(fd: u64, buf_ptr: u64, len: u64) -> u64 {
         Ok(b) => b,
         Err(_) => {
             crate::serial_println!("[SYSCALL] sys_read Error: invalid buffer (EFAULT)");
-            return EFAULT;
+            return EFAULT_RET;
         }
     };
 
@@ -86,7 +86,7 @@ pub fn sys_read(fd: u64, buf_ptr: u64, len: u64) -> u64 {
         Ok(bytes_read) => bytes_read as u64,
         Err(e) => {
             crate::serial_println!("[SYSCALL] sys_read Error: {}", e);
-            u64::MAX
+            map_fd_err(e)
         }
     }
 }
@@ -98,7 +98,7 @@ pub fn sys_write(fd: u64, buf_ptr: u64, len: u64) -> u64 {
         Ok(b) => b,
         Err(_) => {
             crate::serial_println!("[SYSCALL] sys_write Error: invalid buffer (EFAULT)");
-            return EFAULT;
+            return EFAULT_RET;
         }
     };
 
@@ -106,7 +106,7 @@ pub fn sys_write(fd: u64, buf_ptr: u64, len: u64) -> u64 {
         Ok(bytes_written) => bytes_written as u64,
         Err(e) => {
             crate::serial_println!("[SYSCALL] sys_write Error: {}", e);
-            u64::MAX
+            map_fd_err(e)
         }
     }
 }
@@ -120,7 +120,7 @@ pub fn sys_close(fd: u64) -> u64 {
         Ok(_) => 0,
         Err(e) => {
             crate::serial_println!("[SYSCALL] sys_close Error: {}", e);
-            u64::MAX
+            map_fd_err(e)
         }
     }
 }
@@ -130,7 +130,7 @@ pub fn sys_lseek(fd: u64, offset: i64, whence: u64) -> u64 {
         Ok(new_offset) => new_offset as u64,
         Err(e) => {
             crate::serial_println!("[SYSCALL] sys_lseek Error: {}", e);
-            u64::MAX
+            map_fd_err(e)
         }
     }
 }
@@ -183,74 +183,51 @@ pub struct StatBuf {
 }
 
 pub fn sys_mkdir(path_ptr: u64) -> u64 {
-    let path_buf = match crate::sec_mem::validate_user_ptr(path_ptr, MAX_PATH) {
-        Ok(b) => b,
-        Err(_) => return EFAULT,
-    };
-    let len = match user_strn_len(path_buf, MAX_PATH) {
-        Ok(l) => l,
-        Err(e) => return e,
+    let path = match read_path_cstr(path_ptr) {
+        Ok(p) => p,
+        Err(errno) => return errno,
     };
 
-    if let Ok(path) = core::str::from_utf8(&path_buf[..len]) {
-        match crate::fs::mkdir(path) {
-            Ok(_) => 0,
-            Err(e) => {
-                crate::serial_println!("[SYSCALL] sys_mkdir Error: {}", e);
-                u64::MAX
-            }
+    match crate::fs::mkdir(&path) {
+        Ok(_) => 0,
+        Err(e) => {
+            crate::serial_println!("[SYSCALL] sys_mkdir Error: {}", e);
+            EIO_RET
         }
-    } else {
-        u64::MAX
     }
 }
 
 pub fn sys_stat(path_ptr: u64, stat_ptr: u64) -> u64 {
-    let path_buf = match crate::sec_mem::validate_user_ptr(path_ptr, MAX_PATH) {
-        Ok(b) => b,
-        Err(_) => return EFAULT,
-    };
-    let len = match user_strn_len(path_buf, MAX_PATH) {
-        Ok(l) => l,
-        Err(e) => return e,
+    let path = match read_path_cstr(path_ptr) {
+        Ok(p) => p,
+        Err(errno) => return errno,
     };
 
-    let stat_slice = match crate::sec_mem::validate_user_ptr_mut(stat_ptr, core::mem::size_of::<StatBuf>()) {
-        Ok(b) => b,
-        Err(_) => return EFAULT,
-    };
-
-    if let Ok(path) = core::str::from_utf8(&path_buf[..len]) {
-        if crate::fs::is_dir(path) {
-            let stat = StatBuf {
-                st_size: 4096,
-                st_mode: 0x4000 | 0o755, // S_IFDIR | rwxr-xr-x
-                st_ino: 1,
-                st_dev: 0,
-                _reserved: [0; 12],
-            };
-            unsafe {
-                let stat_bytes = core::slice::from_raw_parts(&stat as *const _ as *const u8, core::mem::size_of::<StatBuf>());
-                stat_slice.copy_from_slice(stat_bytes);
-            }
-            0
-        } else if let Ok(size) = crate::fs::get_file_size(path) {
-            let stat = StatBuf {
-                st_size: size as u64,
-                st_mode: 0x8000 | 0o644, // S_IFREG | rw-r--r--
-                st_ino: 2,
-                st_dev: 0,
-                _reserved: [0; 12],
-            };
-            unsafe {
-                let stat_bytes = core::slice::from_raw_parts(&stat as *const _ as *const u8, core::mem::size_of::<StatBuf>());
-                stat_slice.copy_from_slice(stat_bytes);
-            }
-            0
-        } else {
-            u64::MAX
+    let stat = if crate::fs::is_dir(&path) {
+        StatBuf {
+            st_size: 4096,
+            st_mode: 0x4000 | 0o755, // S_IFDIR | rwxr-xr-x
+            st_ino: 1,
+            st_dev: 0,
+            _reserved: [0; 12],
+        }
+    } else if let Ok(size) = crate::fs::get_file_size(&path) {
+        StatBuf {
+            st_size: size as u64,
+            st_mode: 0x8000 | 0o644, // S_IFREG | rw-r--r--
+            st_ino: 2,
+            st_dev: 0,
+            _reserved: [0; 12],
         }
     } else {
-        u64::MAX
+        return ENOENT_RET;
+    };
+
+    let stat_bytes = unsafe {
+        core::slice::from_raw_parts(&stat as *const _ as *const u8, core::mem::size_of::<StatBuf>())
+    };
+    if crate::sec_mem::copy_to_user(stat_ptr, stat_bytes).is_err() {
+        return EFAULT_RET;
     }
+    0
 }
