@@ -70,20 +70,13 @@ jobs:
           cargo check -p libspark
           cargo check -p libspark --features alloc
 
-      - name: Verify SDK examples and hello ELF link
+      - name: Verify SDK examples and reproducible ELF fixtures
         run: |
-          for ex in cat echo gui-demo gui-showcase hello ls terminal; do
+          for ex in cat echo gui-demo gui-showcase hello ipc_fs_slice ls terminal; do
             cargo check --manifest-path "sdk/examples/${ex}/Cargo.toml" --target-dir /tmp/sparkos_sdk_ci
           done
-          cargo rustc --manifest-path sdk/examples/hello/Cargo.toml --release --target x86_64-unknown-none --target-dir /tmp/sparkos_sdk_ci -- -C "link-arg=-T${PWD}/sdk/linker/app.ld"
-          HELLO_ELF="/tmp/sparkos_sdk_ci/x86_64-unknown-none/release/hello"
-          readelf -h "$HELLO_ELF"
-          readelf -l "$HELLO_ELF"
-          readelf -h "$HELLO_ELF" | grep -Eq "Entry point address:[[:space:]]*0x40000000"
-          if readelf -l "$HELLO_ELF" | grep -Eq '(^|[[:space:]])RWE([[:space:]]|$)'; then
-            echo "::error::hello ELF contains RWX (RWE) segment"
-            exit 1
-          fi
+          SDK_TARGET_BASE=/tmp/sparkos_sdk_ci ./tools/build_sdk_apps.sh
+          git diff --exit-code fixtures/sdk_hello.elf fixtures/sdk_ipc_fs_slice.elf
 
       - name: Build bootimage with kernel-regression
         run: |

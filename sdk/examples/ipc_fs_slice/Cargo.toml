@@ -1,0 +1,17 @@
+[package]
+name = "ipc_fs_slice"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+libspark = { path = "../../../libspark" }
+
+[[bin]]
+name = "ipc_fs_slice"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+panic = "abort"
+strip = "symbols"
