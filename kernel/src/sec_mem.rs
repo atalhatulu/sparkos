@@ -154,6 +154,73 @@ pub fn validate_user_ptr_mut<'a>(buf_ptr: u64, len: usize) -> Result<&'a mut [u8
     Ok(unsafe { core::slice::from_raw_parts_mut(buf_ptr as *mut u8, len) })
 }
 
+/// Kullanıcı alanından `dst.len()` baytı doğrulanmış şekilde kopyalar.
+pub fn copy_from_user(user_ptr: u64, dst: &mut [u8]) -> Result<(), &'static str> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    let src = validate_user_ptr(user_ptr, dst.len())?;
+    dst.copy_from_slice(src);
+    Ok(())
+}
+
+/// Çekirdek tamponundan `src.len()` baytı doğrulanmış kullanıcı adresine kopyalar.
+pub fn copy_to_user(user_ptr: u64, src: &[u8]) -> Result<(), &'static str> {
+    if src.is_empty() {
+        return Ok(());
+    }
+    let dst = validate_user_ptr_mut(user_ptr, src.len())?;
+    dst.copy_from_slice(src);
+    Ok(())
+}
+
+/// NUL sonlandırıcılı bir kullanıcı dizgesini sayfa sayfa doğrulayarak okur.
+///
+/// `validate_user_ptr(ptr, max_len)`'den farklı olarak `max_len` baytın tamamının
+/// eşlenmiş olmasını gerektirmez: ilk NUL baytında durur, böylece sayfa sonuna
+/// yakın kısa dizgeler sonraki eşlenmemiş sayfa yüzünden hatalı EFAULT almaz.
+pub fn read_user_cstr(user_ptr: u64, max_len: usize) -> Result<alloc::string::String, &'static str> {
+    if max_len == 0 {
+        return Err("max_len is zero");
+    }
+    if user_ptr == 0 {
+        return Err("null pointer");
+    }
+    if user_ptr < crate::memory::USER_ADDR_BASE || user_ptr >= USER_ADDR_LIMIT {
+        return Err("address outside user space");
+    }
+
+    let mut out = alloc::vec::Vec::new();
+    let mut cur = user_ptr;
+    let mut bytes_read = 0usize;
+
+    while bytes_read < max_len {
+        if cur >= USER_ADDR_LIMIT {
+            return Err("address range outside user space");
+        }
+        let page = Page::containing_address(VirtAddr::new(cur));
+        if !page_is_user_accessible(page) {
+            return Err("page not user-accessible");
+        }
+
+        let page_off = (cur & 0xFFF) as usize;
+        let page_rem = 4096 - page_off;
+        let step = page_rem.min(max_len - bytes_read);
+        let slice = unsafe { core::slice::from_raw_parts(cur as *const u8, step) };
+
+        if let Some(nul_idx) = slice.iter().position(|&b| b == 0) {
+            out.extend_from_slice(&slice[..nul_idx]);
+            return alloc::string::String::from_utf8(out).map_err(|_| "invalid utf-8");
+        }
+
+        out.extend_from_slice(slice);
+        bytes_read += step;
+        cur = cur.checked_add(step as u64).ok_or("address range overflow")?;
+    }
+
+    Err("unterminated user string")
+}
+
 /// L9 demo: çeşitli pointer senaryolarının doğrulama sonuçlarını yazdırır.
 /// Pozitif durum, user.rs'in çalışma zamanında yarattığı USER_ACCESSIBLE
 /// sayfalarla syscall.rs'e entegre edilince gerçekleşir; burada güvenlik
