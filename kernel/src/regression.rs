@@ -202,6 +202,7 @@ pub fn run() {
     semaphore_race_regression();
     ipc_destroy_waiter_regression();
     sleep_mutex_regression();
+    iommu_slpt_map_unmap_regression();
 
     crate::serial_println!("[REGRESSION] ALL PASS");
 }
@@ -923,6 +924,101 @@ fn sleep_mutex_regression() {
     // 3. Drop sonrası kilit tekrar açılmış olmalı
     assert!(mutex.try_lock().is_some());
     crate::serial_println!("[REGRESSION] PASS SleepMutex lock, try_lock and drop semantics");
+}
+
+fn iommu_slpt_map_unmap_regression() {
+    use crate::iommu::{
+        enter_temporary_slpt_for_test, exit_temporary_slpt_for_test, has_domain1_slpt,
+        lookup_iommu_dma_mapping, map_iommu_dma_range, unmap_iommu_dma_range,
+        IOMMU_PTE_READ, IOMMU_PTE_WRITE,
+    };
+
+    let baseline = memory::get_memory_stats().0;
+    let temp_prev = if !has_domain1_slpt() {
+        Some(enter_temporary_slpt_for_test().expect("temporary IOMMU SLPT PML4 allocation"))
+    } else {
+        None
+    };
+
+    // 1. Unmapped kernel address must remain absent in Domain 1 SLPT
+    assert!(
+        lookup_iommu_dma_mapping(0x0100_0000).is_none(),
+        "unmapped kernel physical address must be denied in Domain 1 SLPT"
+    );
+
+    // 2. Reject unaligned, zero-page, and overflow ranges without mutating state
+    assert!(map_iommu_dma_range(0x2000_0001, 1).is_err());
+    assert!(map_iommu_dma_range(0x2000_0000, 0).is_err());
+    assert!(map_iommu_dma_range(u64::MAX & !0xFFF, 2).is_err());
+    assert!(unmap_iommu_dma_range(0x2000_0001, 1).is_err());
+    assert!(unmap_iommu_dma_range(0x2000_0000, 0).is_err());
+
+    // 3. Map, lookup, and unmap through DMA_REGIONS + Domain 1 SLPT using real frames
+    let dma_frame = memory::user_alloc_contiguous_frames(4).expect("DMA regression frames");
+    let dma_phys = dma_frame.start_address().as_u64();
+    for i in 0..4u64 {
+        assert!(lookup_iommu_dma_mapping(dma_phys + i * 4096).is_none());
+    }
+
+    let test_slot = 0xFFFF_FFFEu32;
+    assert!(crate::dma_region::lookup_dma_region(test_slot).is_none());
+    crate::dma_region::register_dma_region(test_slot, dma_phys, 3);
+    assert_eq!(crate::dma_region::lookup_dma_region(test_slot), Some((dma_phys, 3)));
+
+    for i in 0..3u64 {
+        let page_phys = dma_phys + i * 4096;
+        let pte = lookup_iommu_dma_mapping(page_phys)
+            .expect("registered DMA page must be mapped in Domain 1 SLPT");
+        assert_eq!(pte & !0xFFF, page_phys);
+        assert_eq!(pte & (IOMMU_PTE_READ | IOMMU_PTE_WRITE), IOMMU_PTE_READ | IOMMU_PTE_WRITE);
+    }
+    assert!(
+        lookup_iommu_dma_mapping(dma_phys + 3 * 4096).is_none(),
+        "adjacent unmapped frame must remain absent in Domain 1 SLPT"
+    );
+
+    assert_eq!(crate::dma_region::unregister_dma_region(test_slot), Some((dma_phys, 3)));
+    assert!(crate::dma_region::lookup_dma_region(test_slot).is_none());
+    for i in 0..3u64 {
+        assert!(lookup_iommu_dma_mapping(dma_phys + i * 4096).is_none());
+    }
+
+    for i in 0..4u64 {
+        memory::user_free_frame(x86_64::structures::paging::PhysFrame::containing_address(
+            x86_64::PhysAddr::new(dma_phys + i * 4096),
+        ));
+    }
+
+    // 4. OOM rollback across PDPT/PD/PT and 2MB boundary must leak zero frames
+    let oom_phys = 0x0080_0000_0000u64;
+    assert!(lookup_iommu_dma_mapping(oom_phys).is_none());
+    for remaining in [0, 1, 2, 3] {
+        let before_oom = memory::get_memory_stats().0;
+        memory::fail_allocation_after(remaining);
+        let res = map_iommu_dma_range(oom_phys, 513);
+        memory::fail_allocation_after(-1);
+        assert!(res.is_err(), "IOMMU OOM must return Err instead of panicking");
+        assert_eq!(
+            memory::get_memory_stats().0,
+            before_oom,
+            "IOMMU OOM leaked frames at remaining={}",
+            remaining
+        );
+        assert!(lookup_iommu_dma_mapping(oom_phys).is_none());
+    }
+
+    if let Some(prev) = temp_prev {
+        exit_temporary_slpt_for_test(prev);
+    }
+
+    assert_eq!(
+        memory::get_memory_stats().0,
+        baseline,
+        "IOMMU SLPT regression leaked physical frames"
+    );
+    crate::serial_println!(
+        "[REGRESSION] PASS IOMMU Domain 1 SLPT map, lookup, unmap, OOM rollback and unmapped denial"
+    );
 }
 
 
