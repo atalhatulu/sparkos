@@ -43,8 +43,8 @@
 - [x] **3.2 Ring-3 SDK Dikey Dilimi (`fe968e7`):** `libspark` syscall ABI'si düzeltildi; `sdk/examples/ipc_fs_slice` (8. SDK örneği) ve `tools/build_sdk_apps.sh` eklendi; `fixtures/sdk_hello.elf` ve `fixtures/sdk_ipc_fs_slice.elf` gerçek çekirdek QEMU regresyonuna bağlandı.
 - [x] **3.3 Güvenlik Denetimi & Audit-Fix (`1f98366` / `9add028`):**
   - **0 KRİTİK** bulgu.
-  - **2 YÜKSEK** bulgu (2/2 düzeltildi): istisna bağlamında `current_process_info_noalloc` ile heap tahsisatının kaldırılması, `map_user_phys_range_in_cr3` / `rtl8139` / ağ/IPC sınır ve yetki düzeltmeleri.
-  - **6 ORTA** bulgu (**5/6 düzeltildi**, örn. `handle_cow_fault` üzerinde `PageTableFlags::NO_EXECUTE` zorunluluğu ve `regression_harden.rs` doğrulaması; kalan **1/6**: `SYS_GETAFFINITY` `Some(None)` durumunda `u64::MAX` dönüşü bilinen v2.0 ABI maddesi olarak `TECHNICAL_DEBT.md` içine işlendi).
+  - **2 YÜKSEK** bulgu (2/2 düzeltildi): `handle_cow_fault` üzerinde `PageTableFlags::NO_EXECUTE` zorunluluğu (+ `regression_harden.rs` doğrulaması) ve `exit_current()` içindeki `SCHEDULER` yaprak kilit sırası ihlalinin giderilmesi.
+  - **5 ORTA** bulgu (**4/5 düzeltildi**: `RTL8139_DEV` `IrqMutex` sarmalaması, `map_user_phys_range_in_cr3` alt sınır & çakışma kontrolü, `COMP_OP_CREATE_SURFACE` gerçek slot VMA adresi, `recover_user_fault`/`current_process_info_noalloc` ile istisna bağlamında heap tahsisatının kaldırılması; kalan **1/5**: `SYS_GETAFFINITY` `Some(None)` durumunda `u64::MAX` dönüşü bilinen v2.0 ABI maddesi olarak `TECHNICAL_DEBT.md` içine işlendi).
 
 ---
 
