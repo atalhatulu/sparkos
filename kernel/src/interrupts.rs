@@ -393,7 +393,8 @@ fn kill_user_task() -> ! {
 /// once the process is terminated, which is sound.
 fn recover_user_fault(stack: &InterruptStackFrame, addr: u64, why: &str) -> ! {
     if crate::task::process::current_is_user_process() {
-        if let Some((pid, name)) = crate::task::process::current_process_info() {
+        if let Some((pid, name_buf, name_len)) = crate::task::process::current_process_info_noalloc() {
+            let name = core::str::from_utf8(&name_buf[..name_len]).unwrap_or("?");
             crate::ktrace::log_trace(crate::klog::LogLevel::Warn, format_args!("PROC_FAULT pid={} name='{}' rip={:#x} addr={:#x} {}", pid, name, stack.instruction_pointer, addr, why));
             crate::serial_println!(
                 "[USER-FAULT] pid={} vector=14 cr2={:#x} rip={:#x} (name='{}', {})",

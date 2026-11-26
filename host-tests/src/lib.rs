@@ -112,7 +112,22 @@ pub mod rtl8139 {
         pub fn mac_addr(&self) -> [u8; 6] { [0x52, 0x54, 0x00, 0x12, 0x34, 0x56] }
         pub fn get_mac_address(&self) -> [u8; 6] { [0x52, 0x54, 0x00, 0x12, 0x34, 0x56] }
     }
-    pub static mut RTL8139_DEV: Option<DummyNic> = None;
+    pub static RTL8139_DEV: spin::Mutex<Option<DummyNic>> = spin::Mutex::new(None);
+    pub fn mac_address() -> Option<[u8; 6]> {
+        RTL8139_DEV.lock().as_ref().map(|d| d.get_mac_address())
+    }
+    pub fn send_packet(pkt: &[u8]) -> bool {
+        let mut g = RTL8139_DEV.lock();
+        if let Some(d) = g.as_mut() {
+            d.send_packet(pkt);
+            true
+        } else {
+            false
+        }
+    }
+    pub fn poll_rx() -> Option<alloc::vec::Vec<u8>> {
+        RTL8139_DEV.lock().as_mut().and_then(|d| d.poll_rx())
+    }
 }
 
 pub mod net_socket {

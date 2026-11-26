@@ -36,6 +36,11 @@ pub fn create_surface(width: u32, height: u32) -> Result<u64, &'static str> {
 /// Creates a new shared memory surface for a specific owner process PID.
 /// Maps the allocated physical frames into the process's address space at `0x70000000 + slot * 16MB`.
 pub fn create_surface_for_pid(owner_pid: u64, width: u32, height: u32) -> Result<u64, &'static str> {
+    create_surface_for_pid_with_vma(owner_pid, width, height).map(|(sid, _)| sid)
+}
+
+/// Creates a new shared memory surface for `owner_pid` and returns `(surface_id, vma_addr)`.
+pub fn create_surface_for_pid_with_vma(owner_pid: u64, width: u32, height: u32) -> Result<(u64, u64), &'static str> {
     if width == 0 || width > MAX_SURFACE_WIDTH || height == 0 || height > MAX_SURFACE_HEIGHT {
         return Err("Invalid surface dimensions");
     }
@@ -110,7 +115,7 @@ pub fn create_surface_for_pid(owner_pid: u64, width: u32, height: u32) -> Result
     crate::serial_println!("[SURFACE] Process {} created surface {} (slot {}, {}x{}, vma 0x{:x}, phys 0x{:x})",
         owner_pid, surface_id, slot, width, height, vma_addr, phys_frame);
 
-    Ok(surface_id)
+    Ok((surface_id, vma_addr))
 }
 
 /// Presents a dirty rectangle of the specified surface to the compositor for a specific PID.

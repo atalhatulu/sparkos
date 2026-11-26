@@ -10,7 +10,28 @@ pub struct Rtl8139 {
     rx_idx: usize,
 }
 
-pub static mut RTL8139_DEV: Option<Rtl8139> = None;
+pub static RTL8139_DEV: crate::sync::IrqMutex<Option<Rtl8139>> = crate::sync::IrqMutex::new(None);
+
+/// Returns the NIC MAC address if an RTL8139 device is initialized.
+pub fn mac_address() -> Option<[u8; 6]> {
+    RTL8139_DEV.lock().as_ref().map(|dev| dev.get_mac_address())
+}
+
+/// Transmits a raw Ethernet frame if an RTL8139 device is initialized.
+pub fn send_packet(data: &[u8]) -> bool {
+    let mut guard = RTL8139_DEV.lock();
+    if let Some(dev) = guard.as_mut() {
+        dev.send_packet(data);
+        true
+    } else {
+        false
+    }
+}
+
+/// Polls one received Ethernet frame from the RX ring, dropping the device lock before returning.
+pub fn poll_rx() -> Option<Vec<u8>> {
+    RTL8139_DEV.lock().as_mut().and_then(|dev| dev.poll_rx())
+}
 
 impl Rtl8139 {
     pub fn new(io_base: u16) -> Self {
@@ -171,7 +192,7 @@ pub fn init_network() -> Result<(), &'static str> {
         None => return Err("RTL8139 Ethernet Karti Bulunamadi!"),
     };
 
-    unsafe {
+    let io_base = unsafe {
         // BAR0 Oku (Offset 0x10)
         let bar0 = pci_read_u32(dev.bus, dev.slot, dev.func, 0x10);
         let io_base = (bar0 & 0xFFFC) as u16; // Son 2 biti at
@@ -181,9 +202,9 @@ pub fn init_network() -> Result<(), &'static str> {
         let mut cmd = pci_read_u32(dev.bus, dev.slot, dev.func, 0x04);
         cmd |= 0x05; // 0000_0101
         pci_write_u32(dev.bus, dev.slot, dev.func, 0x04, cmd);
-
-        RTL8139_DEV = Some(Rtl8139::new(io_base));
-    }
+        io_base
+    };
+    *RTL8139_DEV.lock() = Some(Rtl8139::new(io_base));
 
     Ok(())
 }

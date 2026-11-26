@@ -219,8 +219,13 @@ pub fn map_user_phys_range_in_cr3(
     count: u64,
     writable: bool,
 ) -> Result<(), &'static str> {
-    if !is_canonical(virt) || virt >= USER_ADDR_LIMIT {
+    if !is_canonical(virt) || virt < USER_ADDR_BASE || virt >= USER_ADDR_LIMIT {
         return Err("user mapping target outside user space");
+    }
+    let byte_len = count.checked_mul(4096).ok_or("user mapping size overflow")?;
+    let end = virt.checked_add(byte_len).ok_or("user mapping range overflow")?;
+    if end > USER_ADDR_LIMIT {
+        return Err("user mapping range exceeds user space");
     }
     let phys_offset = VirtAddr::new(unsafe { PHYS_OFFSET });
     let target = if cr3 == 0 {
@@ -249,7 +254,7 @@ pub fn map_user_phys_range_in_cr3(
             match mapper.map_to_with_table_flags(page, frame, flags, parent, &mut UserFrameAllocatorAdapter) {
                 Ok(tlb) => tlb.flush(),
                 Err(x86_64::structures::paging::mapper::MapToError::PageAlreadyMapped(_)) => {
-                    let _ = mapper.update_flags(page, flags);
+                    return Err("User VA already mapped");
                 },
                 Err(_) => return Err("failed to map phys page to user"),
             }
@@ -274,8 +279,13 @@ pub fn unmap_user_phys_range_in_cr3(
     virt: u64,
     count: u64,
 ) -> Result<(), &'static str> {
-    if !is_canonical(virt) || virt >= USER_ADDR_LIMIT {
+    if !is_canonical(virt) || virt < USER_ADDR_BASE || virt >= USER_ADDR_LIMIT {
         return Err("user unmapping target outside user space");
+    }
+    let byte_len = count.checked_mul(4096).ok_or("user unmapping size overflow")?;
+    let end = virt.checked_add(byte_len).ok_or("user unmapping range overflow")?;
+    if end > USER_ADDR_LIMIT {
+        return Err("user unmapping range exceeds user space");
     }
     let phys_offset = VirtAddr::new(unsafe { PHYS_OFFSET });
     let target = if cr3 == 0 {
@@ -619,6 +629,23 @@ pub fn translate_page_in_cr3(cr3: u64, virt: u64) -> Option<PhysAddr> {
     mapper.translate_page(page).ok().map(|f| f.start_address())
 }
 
+/// Returns the leaf `PageTableFlags` for the 4 KiB page containing `virt` in `cr3`.
+pub fn page_flags_in_cr3(cr3: u64, virt: u64) -> Option<PageTableFlags> {
+    use x86_64::structures::paging::mapper::{Translate, TranslateResult};
+    let phys_offset = VirtAddr::new(unsafe { PHYS_OFFSET });
+    let target = if cr3 == 0 {
+        unsafe { active_level_4_table(phys_offset) }
+    } else {
+        let ptr = (phys_offset + PhysAddr::new(cr3).as_u64()).as_mut_ptr::<PageTable>();
+        unsafe { &mut *ptr }
+    };
+    let mapper = unsafe { OffsetPageTable::new(target, phys_offset) };
+    match mapper.translate(VirtAddr::new(virt)) {
+        TranslateResult::Mapped { flags, .. } => Some(flags),
+        _ => None,
+    }
+}
+
 /// Write `bytes` into a user region already mapped in the given address space
 /// (`cr3`), zero-padding the page(s). Directly writes via physical memory offset
 /// without causing page faults in the current address space.
@@ -723,7 +750,11 @@ pub fn handle_cow_fault(cr3: u64, fault_virt: u64) -> Result<(), &'static str> {
     };
     let mut mapper = unsafe { OffsetPageTable::new(target, VirtAddr::new(phys_offset)) };
     let page = Page::<Size4KiB>::containing_address(VirtAddr::new(page_aligned));
-    let flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::WRITABLE;
+    let flags = PageTableFlags::PRESENT
+        | PageTableFlags::USER_ACCESSIBLE
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::NO_EXECUTE
+        | PageTableFlags::BIT_9;
 
     unsafe {
         // Eski eşlemeyi kaldır (unmap) ve yeni çerçeveyi eşle

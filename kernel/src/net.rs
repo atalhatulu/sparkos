@@ -106,11 +106,7 @@ pub fn send_arp_request(target_ip: Ipv4Addr) {
 }
 
 fn send_ethernet_packet_raw(frame: Vec<u8>) {
-    unsafe {
-        if let Some(ref mut dev) = crate::rtl8139::RTL8139_DEV {
-            dev.send_packet(&frame);
-        }
-    }
+    crate::rtl8139::send_packet(&frame);
 }
 
 /// Build and send an ARP reply announcing `MY_IP -> our MAC` to the requester.
@@ -188,13 +184,9 @@ pub fn handle_incoming_arp(packet: &[u8]) -> bool {
 /// dropped while we wait. Returns whether a reply was learned.
 fn poll_arp_reply(ip: Ipv4Addr, max_tries: usize) -> bool {
     for _ in 0..max_tries {
-        unsafe {
-            if let Some(ref mut dev) = crate::rtl8139::RTL8139_DEV {
-                if let Some(packet) = dev.poll_rx() {
-                    if !handle_incoming_arp(&packet) {
-                        crate::net_socket::handle_incoming_packet(&packet);
-                    }
-                }
+        if let Some(packet) = crate::rtl8139::poll_rx() {
+            if !handle_incoming_arp(&packet) {
+                crate::net_socket::handle_incoming_packet(&packet);
             }
         }
         if arp_cache_lookup(&ip).is_some() {
@@ -229,12 +221,7 @@ pub fn get_mac_for_ip(ip: Ipv4Addr) -> [u8; 6] {
 }
 
 pub fn get_my_mac() -> [u8; 6] {
-    unsafe {
-        if let Some(ref dev) = crate::rtl8139::RTL8139_DEV {
-            return dev.get_mac_address();
-        }
-    }
-    [0; 6]
+    crate::rtl8139::mac_address().unwrap_or([0; 6])
 }
 
 pub fn send_ethernet_packet(dest_mac: [u8; 6], ethertype: u16, payload: &[u8]) {
@@ -245,11 +232,7 @@ pub fn send_ethernet_packet(dest_mac: [u8; 6], ethertype: u16, payload: &[u8]) {
     packet.extend_from_slice(&ethertype.to_be_bytes());
     packet.extend_from_slice(payload);
     
-    unsafe {
-        if let Some(ref mut dev) = crate::rtl8139::RTL8139_DEV {
-            dev.send_packet(&packet);
-        }
-    }
+    crate::rtl8139::send_packet(&packet);
 }
 
 pub fn build_ipv4_packet(dest_ip: Ipv4Addr, protocol: u8, payload: &[u8]) -> Vec<u8> {

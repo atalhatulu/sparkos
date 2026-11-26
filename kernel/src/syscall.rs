@@ -806,17 +806,13 @@ fn sys_net_send_frame(buf_ptr: u64, len: u64) -> u64 {
         Ok(b) => b,
         Err(_) => return EFAULT,
     };
-    unsafe {
-        if let Some(dev) = &mut crate::rtl8139::RTL8139_DEV {
-            dev.send_packet(bytes);
-            return len;
-        }
+    if crate::rtl8139::send_packet(bytes) {
+        return len;
     }
     EACCES
 }
 
 /// Aşama 6.3: Zero-Copy / Direct L2 Frame Alım Köprüsü.
-#[allow(static_mut_refs)]
 fn sys_net_recv_frame(buf_ptr: u64, max_len: u64) -> u64 {
     if !crate::task::process::current_is_user_process() {
         return EACCES;
@@ -825,14 +821,10 @@ fn sys_net_recv_frame(buf_ptr: u64, max_len: u64) -> u64 {
         Ok(b) => b,
         Err(_) => return EFAULT,
     };
-    unsafe {
-        if let Some(dev) = &mut crate::rtl8139::RTL8139_DEV {
-            if let Some(packet) = dev.poll_rx() {
-                let copy_len = packet.len().min(max_len as usize);
-                user_buf[..copy_len].copy_from_slice(&packet[..copy_len]);
-                return copy_len as u64;
-            }
-        }
+    if let Some(packet) = crate::rtl8139::poll_rx() {
+        let copy_len = packet.len().min(max_len as usize);
+        user_buf[..copy_len].copy_from_slice(&packet[..copy_len]);
+        return copy_len as u64;
     }
     EAGAIN
 }
