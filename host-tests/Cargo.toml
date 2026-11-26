@@ -1,0 +1,12 @@
+[package]
+name = "sparkos-host-tests"
+version = "0.1.0"
+edition = "2021"
+
+# Standalone host test harness: validates SparkOS core/pure kernel modules via `cargo test`.
+[dependencies]
+spark-abi = { path = "../spark-abi" }
+spin = { version = "0.9", features = ["once", "rwlock", "mutex", "spin_mutex"] }
+# ipc.rs IRQ notification queue uses crossbeam ArrayQueue —
+# same no_std + alloc configuration as the kernel.
+crossbeam-queue = { version = "0.3.8", default-features = false, features = ["alloc"] }

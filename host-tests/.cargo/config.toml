@@ -1,0 +1,9 @@
+# Override the parent SparkOS kernel config (build-std = ["core", "compiler_builtins", "alloc"] for x86_64-unknown-none).
+# This test crate targets the HOST so we can run `cargo test` for kernel host-testable modules.
+# Cargo appends array keys across parent `.cargo/config.toml` files rather than replacing them with `[]`,
+# so adding `"std"` here keeps the rebuilt std/core/alloc coherent for `cargo test` without needing `-Zbuild-std=`.
+[unstable]
+build-std = ["std"]
+
+[build]
+target = "x86_64-unknown-linux-gnu"
