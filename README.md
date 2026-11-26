@@ -102,11 +102,18 @@ SparkOS’un hedefi capability tabanlı bir mikroçekirdektir. Aşağıdaki diya
 ### Derleme
 ```bash
 # Çekirdek imajını derle
-cargo bootimage
+cargo bootimage --manifest-path kernel/Cargo.toml
+
+# Çekirdek içi regresyon testleriyle derle
+cargo bootimage --manifest-path kernel/Cargo.toml --features kernel-regression
+
+# Ring-3 SDK ELF fixture'larını üret ve doğrula (sdk_hello.elf, sdk_ipc_fs_slice.elf)
+./tools/build_sdk_apps.sh
 ```
 
-### QEMU ile Çalıştırma (SMP + IOMMU Desteğiyle)
+### QEMU ile Çalıştırma ve Regresyon Testi (SMP + IOMMU Desteğiyle)
 ```bash
+# Doğrudan QEMU başlatma
 qemu-system-x86_64 \
   -M q35,kernel-irqchip=split \
   -device intel-iommu \
@@ -118,12 +125,27 @@ qemu-system-x86_64 \
   -netdev user,id=net0 \
   -device rtl8139,netdev=net0 \
   -smp 2
+
+# Headless QEMU regresyon paketi (31 [REGRESSION] PASS kontrolü)
+python3 tools/qemu_smoke.py \
+  --image target/x86_64-unknown-none/debug/bootimage-sparkos.bin \
+  --disk disk.img \
+  --output /tmp/qemu_regression \
+  --regression \
+  --cpus 2 \
+  --memory 256M
 ```
 
-### Invariant Test Paketini Koşma
+### Konak Birim ve Değişmez (Invariant) Testlerini Koşma
 ```bash
-cd scratch/cap_test
-cargo test -Zbuild-std= --target x86_64-unknown-linux-gnu -- --test-threads=1
+# 917 konak testi
+cd host-tests
+cargo test -- --test-threads=1
+```
+
+### Mimari Bağımlılık Sınırı Denetimi
+```bash
+./tools/check_deps.sh
 ```
 
 ---
@@ -132,25 +154,36 @@ cargo test -Zbuild-std= --target x86_64-unknown-linux-gnu -- --test-threads=1
 
 ```text
 sparkos/
-├── src/                    # Mikroçekirdek Kaynak Kodları
-│   ├── main.rs             # Çekirdek Giriş Noktası ve Boot Dizisi
-│   ├── smp.rs              # SMP Başlatma, TLB Shootdown, Work-Stealing
-│   ├── iommu.rs            # Intel VT-d IOMMU Sürücüsü ve SLPT Yönetimi
-│   ├── cap.rs              # CSpace ve Capability Güvenlik Çekirdeği
-│   ├── memory.rs           # Bellek Yönetimi, Sayfa Tabloları, Frame Allocator
-│   ├── interrupts.rs       # IDT, LAPIC/IOAPIC ve IPI Kesme Dağıtımı
-│   ├── ipc.rs              # Mikroçekirdek Eşzamansız Mesajlaşma Kanalları
-│   ├── service.rs          # Servis Bağımlılık Grafı ve Süreç Denetimi
-│   ├── fs.rs               # SPFS v2 Dosya Sistemi ve VFS Katmanı
-│   ├── wm.rs               # Pencere Yöneticisi ve Olay Yönlendirme
-│   └── surface.rs          # Shmem Tabanlı Grafik Yüzey Çizimi
-├── sdk/                    # Kullanıcı Alanı Uygulama Geliştirme Kiti
-│   ├── libspark/           # Kullanıcı Alanı Standart Kütüphanesi
-│   ├── headers/            # C/Rust ABI Başlık Dosyaları (sparkos_abi.h)
-│   ├── linker/             # Bağımsız ELF Linker Scripti (app.ld)
-│   └── examples/           # Örnek Ring 3 Uygulamaları (sh, cat, echo, ls, wm)
-├── tools/                  # Test ve geliştirme araçları (qemu_smoke.py, gen_font.py, font.h)
-├── TECHNICAL_DEBT.md       # Teknik Borç Takibi ve Çözüm Planları
+├── Cargo.toml                  # Workspace tanımı (spark-abi, libspark, kernel)
+├── kernel/
+│   ├── Cargo.toml
+│   └── src/                    # Mikroçekirdek kaynak kodları
+│       ├── main.rs             # Çekirdek giriş noktası ve boot dizisi
+│       ├── smp.rs              # SMP başlatma, TLB shootdown, work-stealing
+│       ├── iommu.rs            # Intel VT-d IOMMU sürücüsü ve SLPT yönetimi
+│       ├── cap.rs              # CSpace ve Capability güvenlik çekirdeği
+│       ├── memory.rs           # Bellek yönetimi, sayfa tabloları, FramePool, CoW
+│       ├── sec_mem.rs          # Güvenli kullanıcı işaretçisi/string doğrulama
+│       ├── interrupts.rs       # IDT, LAPIC/IOAPIC, syscall_entry ve IPI dağıtımı
+│       ├── ipc.rs              # Eşzamansız mesajlaşma kanalları
+│       ├── service.rs          # Servis bağımlılık grafı ve süreç denetimi
+│       ├── fs.rs               # SPFS v2 dosya sistemi ve VFS katmanı
+│       ├── wm.rs               # Pencere yöneticisi ve olay yönlendirme
+│       ├── regression.rs       # 27 çekirdek/IOMMU/SDK QEMU regresyonu
+│       └── regression_harden.rs# 4 sertleştirme QEMU regresyonu
+├── spark-abi/                  # Ortak syscall numaraları, errno ve CapError ABI'si
+├── libspark/                   # Ring-3 no_std kullanıcı alanı kütüphanesi
+├── host-tests/                 # 917 konak birim ve değişmez testi
+├── sdk/                        # Kullanıcı alanı uygulama geliştirme kiti
+│   ├── headers/                # C ABI başlık dosyası (sparkos_abi.h)
+│   ├── linker/                 # Bağımsız ELF linker scripti (app.ld)
+│   ├── libspark_ui/            # Kullanıcı alanı UI bileşenleri
+│   ├── spark                   # SDK CLI geliştirici aracı
+│   └── examples/               # 8 örnek uygulama (cat, echo, gui-demo, gui-showcase, hello, ipc_fs_slice, ls, terminal)
+├── fixtures/                   # Önceden derlenmiş Ring-3 ELF'ler (hello.elf, sdk_hello.elf, sdk_ipc_fs_slice.elf)
+├── tools/                      # build_sdk_apps.sh, check_deps.sh, qemu_smoke.py, mkfs_spfs.py, fsck_spfs.py vb.
+├── docs/                       # Mimari, kilit, sertleştirme ve onarım planı belgeleri
+└── TECHNICAL_DEBT.md           # Teknik borç takibi ve v2.0 maddeleri
 ```
 
 ---

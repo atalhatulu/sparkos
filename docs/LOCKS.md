@@ -52,6 +52,8 @@ Seviye 7: Çizelgeleyici ve İş Parçacığı Tablosu (SCHEDULER - YAPRAK KİL�
 | `VFS` | `src/fs.rs` | `SleepMutex<FsNode>` | Hayır | Dosya sistemi işlemleri | 3 | **SleepMutex (IF=1)** |
 | `BLOCK_CACHE` | `src/fs.rs` | `IrqMutex<BlockCache>` | Hayır | Disk blok önbelleği | 3 | Standart |
 | `DATA_DRIVE` | `src/ata.rs` | `IrqMutex<AtaDrive>` | Hayır | ATA PIO disk okuma/yazma | 3 | Standart |
+| `IOMMU_STATE` | `src/iommu.rs` | `IrqMutex<IommuState>` | Hayır (`DMA_REGIONS` veya `SERIAL` ile iç içe alınmaz) | Intel VT-d Domain 1 SLPT, IOTLB, hata günlüğü | 3 | **ZORUNLU (IrqMutex)** |
+| `DMA_REGIONS` | `src/dma_region.rs` | `spin::Mutex<BTreeMap<u32, (u64, u64)>>` | Hayır | DMA bölge kaydı ve arama (kısa süreli, syscall/init) | 3 | Standart (`spin::Mutex`) |
 | `RTL8139_DEV` | `src/rtl8139.rs` | `IrqMutex<Option<Rtl8139>>` | Hayır | NIC TX/RX/MAC erişimi (kısa süreli, callback dışı) | 3 | Standart (`IrqMutex`) |
 | `MOUSE` | `src/mouse.rs` | `IrqMutex<MouseState>` | Evet (Mouse IRQ 12) | Mouse interrupt işleme | 3 | **ZORUNLU (IrqMutex)** |
 | `CURSOR` | `src/cursor.rs` | `IrqMutex<CursorState>` | Evet (Mouse IRQ 12) | Mouse imleç koordinat güncellemesi | 3 | **ZORUNLU (IrqMutex)** |
@@ -60,13 +62,16 @@ Seviye 7: Çizelgeleyici ve İş Parçacığı Tablosu (SCHEDULER - YAPRAK KİL�
 | `IRQ_BINDINGS` | `src/ipc.rs` | `IrqMutex<BTreeMap<..>>` | Hayır (IRQ tetiklemesi `IRQ_EVENTS` atomik kuyruğunda) | `bind_irq`, `unbind_irq` | 4 | **ZORUNLU (IrqMutex)** |
 | `INPUT_QUEUES` | `src/input.rs` | `IrqMutex<BTreeMap<..>>` | Evet (Mouse/Keyboard yönlendirme) | Girdi olay dağıtımı | 4 | **ZORUNLU (IrqMutex)** |
 | `KERNEL_INPUT_OWNERS`| `src/input.rs` | `IrqMutex<BTreeSet<..>>` | Evet (Input dispatch) | Giriş odağı | 4 | **ZORUNLU (IrqMutex)** |
-| `FD_TABLE` | `src/fd.rs` | `IrqMutex<FdTable>` | Hayır | Syscall open/close/read/write | 4 | Standart |
+| `FD_TABLE` | `src/fd.rs` | `spin::Lazy<spin::Mutex<FdTable>>` | Hayır | Syscall open/close/read/write (`0..=2` stdio rezerve) | 4 | Standart (`spin::Mutex`) |
 | `SERVICE_MANAGER` | `src/service.rs` | `IrqMutex<ServiceManager>`| Hayır | Ring-3 servis kaydı, keşfi, yeniden başlatma | 4 | Standart (`IrqMutex`) |
-| `SOCKET_TABLE` | `src/net_socket.rs` | `IrqMutex<SocketTable>` | Hayır | Ağ soket syscall'ları | 4 | Standart |
+| `SOCKET_TABLE` | `src/net_socket.rs` | `spin::Mutex<SocketTable>` | Hayır | Ağ soket syscall'ları | 4 | Standart (`spin::Mutex`) |
 | `STATE` (Cap Core)| `src/cap.rs` | `IrqMutex<Option<CoreState>>`| Evet (Timer `expire_lent_capabilities` -> `revoke`) | Cap create, transfer, lend, grant, revoke, syscall | 5 | **ZORUNLU (IrqMutex)** |
 | `LEND_EXPIRIES` | `src/cap.rs` | `IrqMutex<BTreeMap<..>>` | Evet (Timer IRQ) | `lend`, `expire_lent_capabilities` | 5 | **ZORUNLU (IrqMutex)** |
+| `PERMISSION_MANAGER`| `src/permission.rs` | `spin::Mutex<PermissionManager>` | Hayır | Süreç izin kaydı/denetimi (syscall/service bağlamı) | 5 | Standart (`spin::Mutex`) |
 | `RUN_QUEUES` | `src/smp.rs` | `[IrqMutex<RunQueue>; 8]` | Evet (Reschedule IPI/Timer) | SMP work stealing, enqueue/dequeue | 6 | **ZORUNLU (IrqMutex)** |
 | `CPU_STATES` | `src/smp.rs` | `IrqMutex<[PerCpuState]>` | Evet (Timer/Watchdog) | Heartbeat, APIC keşfi | 6 | **ZORUNLU (IrqMutex)** |
+| `PROCESS_LIST` | `src/task/mod.rs` | `spin::Lazy<spin::Mutex<BTreeMap<u64, String>>>` | Hayır | Süreç adı listesi (spawn/teardown/shell) | 6 | Standart (`spin::Mutex`) |
+| `KILLED_PROCESSES` | `src/task/mod.rs` | `spin::Lazy<IrqMutex<Vec<u64>>>` | Evet (`exit_current` / `recover_user_fault`) | Sonlandırılan PID kuyruğu (`crash_reporter`) | 6 | **ZORUNLU (IrqMutex)** |
 | `PER_CPU_SCHEDULER`| `src/task/process.rs`| `IrqMutex<[..]>` | Evet (Timer IRQ) | SMP çizelgeleme, tick | 6 | **ZORUNLU (IrqMutex)** |
 | `SCHEDULER` | `src/task/process.rs` | `IrqMutex<Scheduler>` | Evet (Timer IRQ `timer_tick`) | Thread switch, process spawn/exit, sleep queue | 7 | **ZORUNLU (IrqMutex - YAPRAK)** |
 
@@ -78,8 +83,8 @@ Seviye 7: Çizelgeleyici ve İş Parçacığı Tablosu (SCHEDULER - YAPRAK KİL�
    Koşul kilitleri (`IrqMutex`) tutulurken `SCHEDULER.lock()` alınarak süreç `WaitQueue`'ya kaydedilir (`prepare_wait`), ardından önce `SCHEDULER`, sonra koşul kilidi bırakılır ve `schedule()` çağrılır. Bu sıra hiyerarşiye (Seviye 2/3/4 -> Seviye 7) tam uyumludur.
 3. **Assert Doğrulaması:**
    `schedule()` fonksiyonuna giriş yapıldığında `irq_locks_held() == 0` olduğu assert edilerek yaprak kilit kuralının çiğnenmediği her context switch'te matematiksel olarak doğrulanır.
-4. **İstisna (Exception) Bağlamında Kalan Heap ve Kilit Kullanımları (Faz 3 Notu):**
-   - `kernel/src/interrupts.rs` içindeki `#SS`, `#GP`, `#AC` ve `#PF` kullanıcı hatası yollarından `alloc::format!` kaldırılıp sabit boyutlu `StackBuf<96>` kullanılmıştır.
-   - Ancak `recover_user_fault()` hâlâ `crate::task::process::current_process_info()` çağrısı yapar; bu fonksiyon `SCHEDULER` (`IrqMutex`) kilidini tutarken `p.name.clone()` ile global `LockedHeap` (`spin::Mutex`, IRQ-güvensiz) üzerinde tahsisat gerçekleştirir (ardından `interrupts::enable()` ve `exit_current()` çalışır).
-   - `page_fault_handler` içindeki CoW (`CAUSED_BY_WRITE`) dalı `memory::handle_cow_fault` üzerinden `COW_PAGES` (`IrqMutex`) altında `BTreeMap` düğümü serbest bırakarak `LockedHeap`'e dokunabilir.
-   - `allocator::ALLOCATOR` (`LockedHeap`), `FD_TABLE` (`kernel/src/fd.rs`) ve `SOCKET_TABLE` (`kernel/src/net_socket.rs`) hâlâ IRQ-güvensiz `spin::Mutex` kullanmaktadır (`FD_TABLE` ve `SOCKET_TABLE` yalnızca syscall/process bağlamında alınır).
+4. **İstisna (Exception) Bağlamında Kalan Heap ve Kilit Kullanımları (Aşama 3 / Audit-Fix Notu):**
+   - `kernel/src/interrupts.rs` içindeki `#SS`, `#GP`, `#AC` ve `#PF` kullanıcı hatası yollarından `alloc::format!` kaldırılıp yığın tabanlı sabit boyutlu `StackBuf<96>` kullanılmıştır.
+   - `recover_user_fault()` (`kernel/src/interrupts.rs:396`) artık `crate::task::process::current_process_info_noalloc()` (`kernel/src/task/process.rs:2004`) çağırır; bu fonksiyon `SCHEDULER` (`IrqMutex`) kilidi altında `p.name` baytlarını `[u8; 32]` yığın tamponuna kopyalar ve `LockedHeap` üzerinde hiçbir tahsisat yapmaz (ardından `interrupts::enable()` ve `exit_current()` çalışır).
+   - **Kalan küçük madde:** `page_fault_handler` içindeki CoW (`CAUSED_BY_WRITE`) dalı `memory::handle_cow_fault` (`kernel/src/memory.rs:727-732`) üzerinden `COW_PAGES` (`IrqMutex`) altında `BTreeMap::remove` çağırarak `BTreeMap` düğümünü `LockedHeap` üzerinde serbest bırakabilir.
+   - `allocator::ALLOCATOR` (`LockedHeap`), `FD_TABLE` (`kernel/src/fd.rs:126`), `SOCKET_TABLE` (`kernel/src/net_socket.rs:69`), `DMA_REGIONS` (`kernel/src/dma_region.rs:226`), `PERMISSION_MANAGER` (`kernel/src/permission.rs:127`) ve `PROCESS_LIST` (`kernel/src/task/mod.rs:8`) `spin::Mutex` kullanmaktadır (yalnızca IRQ-dışı syscall/process/init bağlamında alınırlar).
