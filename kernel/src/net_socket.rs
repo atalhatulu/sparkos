@@ -618,7 +618,11 @@ pub use spark_abi::net::{
 pub fn dispatch_net_request(req: &NetRequest, data_payload: Option<&[u8]>) -> (NetResponse, Vec<u8>) {
     match req.opcode {
         NET_OP_SOCKET => {
-            let sock_type = if req.proto == IPPROTO_TCP { SocketType::Tcp } else { SocketType::Udp };
+            let sock_type = match req.proto {
+                IPPROTO_TCP => SocketType::Tcp,
+                IPPROTO_UDP => SocketType::Udp,
+                _ => return (NetResponse::err(spark_abi::errno::EINVAL as u32), Vec::new()),
+            };
             if let Some(fd) = socket(sock_type) {
                 (NetResponse::ok(fd as u32, 0), Vec::new())
             } else {
@@ -652,22 +656,35 @@ pub fn dispatch_net_request(req: &NetRequest, data_payload: Option<&[u8]>) -> (N
         }
         NET_OP_SEND => {
             let payload = data_payload.unwrap_or(&[]);
-            if send(req.socket_id as usize, payload) {
-                (NetResponse::ok(req.socket_id, payload.len() as u32), Vec::new())
+            let send_len = (req.payload_len as usize).min(payload.len());
+            let bounded = &payload[..send_len];
+            if send(req.socket_id as usize, bounded) {
+                (
+                    NetResponse::ok(req.socket_id, u32::try_from(bounded.len()).unwrap_or(u32::MAX)),
+                    Vec::new(),
+                )
             } else {
                 (NetResponse::err(spark_abi::errno::EIO as u32), Vec::new())
             }
         }
         NET_OP_RECV => {
             if let Some(data) = recv(req.socket_id as usize) {
-                let len = data.len() as u32;
+                let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
                 (NetResponse::ok(req.socket_id, len), data)
             } else {
                 (NetResponse::err(spark_abi::errno::EAGAIN as u32), Vec::new())
             }
         }
         NET_OP_CLOSE => {
-            close(req.socket_id as usize);
+            let fd = req.socket_id as usize;
+            let exists = {
+                let table = SOCKET_TABLE.lock();
+                table.sockets.iter().any(|s| s.as_ref().map_or(false, |sock| sock.fd == fd))
+            };
+            if !exists {
+                return (NetResponse::err(spark_abi::errno::EBADF as u32), Vec::new());
+            }
+            close(fd);
             (NetResponse::ok(req.socket_id, 0), Vec::new())
         }
         _ => (NetResponse::err(spark_abi::errno::ENOSYS as u32), Vec::new()),

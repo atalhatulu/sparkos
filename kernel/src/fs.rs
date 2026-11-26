@@ -1592,7 +1592,9 @@ pub fn dispatch_fs_request(req: &FsRequest, data_payload: Option<&[u8]>) -> (FsR
         FS_OP_OPEN => {
             let path = req.path_str();
             if req.flags & O_CREAT != 0 {
-                let _ = write_file_bytes(path, &[]);
+                if write_file_bytes(path, &[]).is_err() {
+                    return (FsResponse::err(spark_abi::errno::EIO as u32), Vec::new());
+                }
             }
             if let Ok(content) = read_file_bytes(path) {
                 let mut resp = FsResponse::ok(1, content.len() as u64);
@@ -1605,8 +1607,9 @@ pub fn dispatch_fs_request(req: &FsRequest, data_payload: Option<&[u8]>) -> (FsR
         FS_OP_READ => {
             let path = req.path_str();
             if let Ok(content) = read_file_bytes(path) {
-                let start = (req.offset as usize).min(content.len());
-                let end = (start + req.length as usize).min(content.len());
+                let start = usize::try_from(req.offset).unwrap_or(content.len()).min(content.len());
+                let len = usize::try_from(req.length).unwrap_or(usize::MAX);
+                let end = start.checked_add(len).unwrap_or(content.len()).min(content.len());
                 let slice = &content[start..end];
                 (FsResponse::ok(req.handle, slice.len() as u64), slice.to_vec())
             } else {

@@ -31,7 +31,13 @@ impl FdTable {
     }
 
     pub fn open(&mut self, path: &str, flags: u32) -> Result<usize, &'static str> {
-        let fd = self.fds.iter().position(|f| f.is_none()).ok_or("No free fd")?;
+        // Reserve fds 0..=2 for per-process stdio (stdin/stdout/stderr) so
+        // opened file descriptors never collide with seeded stdio capabilities.
+        let fd = self.fds[3..]
+            .iter()
+            .position(|f| f.is_none())
+            .map(|i| i + 3)
+            .ok_or("No free fd")?;
         
         // VFS kontrolü. Seeded binaries (e.g. /bin/hello) are backed by the
         // binary-safe store and are always openable, even though their SPFS

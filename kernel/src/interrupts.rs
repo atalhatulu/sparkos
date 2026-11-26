@@ -205,12 +205,47 @@ extern "x86-interrupt" fn segment_not_present_handler(
     loop { x86_64::instructions::hlt(); }
 }
 
+/// Fixed-size stack buffer for formatting exception messages without touching
+/// the global heap allocator (`LockedHeap`) inside an interrupt/exception frame.
+struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuf<N> {
+    const fn new() -> Self {
+        Self { buf: [0; N], len: 0 }
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> core::fmt::Write for StackBuf<N> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let avail = N.saturating_sub(self.len);
+        if avail == 0 {
+            return Ok(());
+        }
+        let mut take = s.len().min(avail);
+        while take > 0 && !s.is_char_boundary(take) {
+            take -= 1;
+        }
+        self.buf[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
+        self.len += take;
+        Ok(())
+    }
+}
+
 extern "x86-interrupt" fn stack_segment_handler(
     stack: InterruptStackFrame,
     error_code: u64,
 ) {
     if fault_from_user(&stack) {
-        recover_user_fault(&stack, 0, &alloc::format!("#SS err={:#x}", error_code));
+        let mut msg = StackBuf::<96>::new();
+        let _ = core::fmt::write(&mut msg, format_args!("#SS err={:#x}", error_code));
+        recover_user_fault(&stack, 0, msg.as_str());
     }
     serial_println!("[PANIC] Stack segment fault (error={:#x})", error_code);
     loop { x86_64::instructions::hlt(); }
@@ -221,7 +256,9 @@ extern "x86-interrupt" fn general_protection_fault_handler(
     error_code: u64,
 ) {
     if fault_from_user(&stack) {
-        recover_user_fault(&stack, 0, &alloc::format!("#GP err={:#x}", error_code));
+        let mut msg = StackBuf::<96>::new();
+        let _ = core::fmt::write(&mut msg, format_args!("#GP err={:#x}", error_code));
+        recover_user_fault(&stack, 0, msg.as_str());
     }
     serial_println!("[PANIC] GPF (error={:#x}) rip={:#x} cs={:#x} rsp={:#x}", error_code, stack.instruction_pointer.as_u64(), stack.code_segment.0, stack.stack_pointer.as_u64());
     let rsp_ptr = stack.stack_pointer.as_u64() as *const u64;
@@ -238,7 +275,9 @@ extern "x86-interrupt" fn alignment_check_handler(
     error_code: u64,
 ) {
     if fault_from_user(&stack) {
-        recover_user_fault(&stack, 0, &alloc::format!("#AC err={:#x}", error_code));
+        let mut msg = StackBuf::<96>::new();
+        let _ = core::fmt::write(&mut msg, format_args!("#AC err={:#x}", error_code));
+        recover_user_fault(&stack, 0, msg.as_str());
     }
     serial_println!("[PANIC] Alignment check (error={:#x})", error_code);
     loop { x86_64::instructions::hlt(); }
@@ -414,7 +453,9 @@ extern "x86-interrupt" fn page_fault_handler(
 
         // User fault: the process touched memory it is not allowed to. Recover
         // it under the process model. `recover_user_fault` diverges.
-        recover_user_fault(&stack, addr, &alloc::format!("err={:?}", error_code));
+        let mut msg = StackBuf::<96>::new();
+        let _ = core::fmt::write(&mut msg, format_args!("err={:?}", error_code));
+        recover_user_fault(&stack, addr, msg.as_str());
     }
 
     // Kernel-space fault: this is a real kernel bug; halt and panic. Reached

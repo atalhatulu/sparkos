@@ -3,7 +3,10 @@ use crate::cap::Rights;
 use crate::syscall_cap;
 
 pub use spark_abi::syscall::*;
-pub use spark_abi::errno::{EACCES_RET as EACCES, EAGAIN_RET as EAGAIN, EFAULT_RET as EFAULT};
+pub use spark_abi::errno::{
+    EACCES_RET as EACCES, EAGAIN_RET as EAGAIN, EBADF_RET, EFAULT_RET as EFAULT,
+    EINVAL_RET, EIO_RET, ENOENT_RET, ENOMEM_RET, ENOSYS_RET, ESRCH_RET,
+};
 
 pub fn init() {
     serial_println!("[OK] Syscall dispatcher initialized");
@@ -101,7 +104,7 @@ pub extern "C" fn syscall_dispatcher(
                 Ok(pid) => pid,
                 Err(e) => {
                     serial_println!("[SYSCALL] SYS_EXEC failed: {}", e);
-                    u64::MAX
+                    EINVAL_RET
                 }
             }
         }
@@ -120,7 +123,7 @@ pub extern "C" fn syscall_dispatcher(
                 }
             } else {
                 // Process not found -> return -ENOENT (-2)
-                (-2i64) as u64
+                ENOENT_RET
             }
         }
         SYS_WRITE => {
@@ -153,7 +156,7 @@ pub extern "C" fn syscall_dispatcher(
         SYS_CREATE_SURFACE => {
             match crate::surface::create_surface(arg1 as u32, arg2 as u32) {
                 Ok(id) => id,
-                Err(_) => u64::MAX,
+                Err(_) => ENOMEM_RET,
             }
         }
         #[cfg(feature = "legacy-desktop")]
@@ -164,14 +167,14 @@ pub extern "C" fn syscall_dispatcher(
             let h = (arg2 & 0xFFFF) as u32;
             match crate::surface::present_surface(arg1, x, y, w, h) {
                 Ok(_) => 0,
-                Err(_) => u64::MAX,
+                Err(_) => EINVAL_RET,
             }
         }
         #[cfg(feature = "legacy-desktop")]
         SYS_DESTROY_SURFACE => {
             match crate::surface::destroy_surface(arg1) {
                 Ok(_) => 0,
-                Err(_) => u64::MAX,
+                Err(_) => EINVAL_RET,
             }
         }
         #[cfg(feature = "legacy-desktop")]
@@ -179,7 +182,7 @@ pub extern "C" fn syscall_dispatcher(
             let pid = crate::task::process::current_pid();
             match crate::wm::WM.lock().create_window(pid, arg1, arg2 as i32, arg3 as i32, arg4 as u32, arg5 as u32) {
                 Ok(id) => id,
-                Err(_) => u64::MAX,
+                Err(_) => ENOMEM_RET,
             }
         }
         #[cfg(feature = "legacy-desktop")]
@@ -194,7 +197,7 @@ pub extern "C" fn syscall_dispatcher(
                     }
                     0
                 }
-                Err(_) => u64::MAX,
+                Err(_) => EINVAL_RET,
             }
         }
         #[cfg(feature = "legacy-desktop")]
@@ -202,7 +205,7 @@ pub extern "C" fn syscall_dispatcher(
             let pid = crate::task::process::current_pid();
             match crate::wm::WM.lock().move_window(pid, arg1, arg2 as i32, arg3 as i32) {
                 Ok(_) => 0,
-                Err(_) => u64::MAX,
+                Err(_) => EINVAL_RET,
             }
         }
         #[cfg(feature = "legacy-desktop")]
@@ -210,7 +213,7 @@ pub extern "C" fn syscall_dispatcher(
             let pid = crate::task::process::current_pid();
             match crate::wm::WM.lock().minimize_window(pid, arg1) {
                 Ok(_) => 0,
-                Err(_) => u64::MAX,
+                Err(_) => EINVAL_RET,
             }
         }
         #[cfg(feature = "legacy-desktop")]
@@ -218,7 +221,7 @@ pub extern "C" fn syscall_dispatcher(
             let pid = crate::task::process::current_pid();
             match crate::wm::WM.lock().restore_window(pid, arg1) {
                 Ok(_) => 0,
-                Err(_) => u64::MAX,
+                Err(_) => EINVAL_RET,
             }
         }
         #[cfg(feature = "legacy-desktop")]
@@ -244,14 +247,14 @@ pub extern "C" fn syscall_dispatcher(
         SYS_CREATE_WINDOW | SYS_DESTROY_WINDOW | SYS_MOVE_WINDOW |
         SYS_MINIMIZE_WINDOW | SYS_RESTORE_WINDOW | SYS_POLL_EVENT => {
             // TODO(Faz5): desktop & surface syscalls routed to user-space compositor service
-            u64::MAX
+            ENOSYS_RET
         }
         SYS_SETAFFINITY => {
             let pid = if arg1 == 0 { crate::task::process::current_pid() } else { arg1 };
             let target_cpu = if arg2 == u64::MAX { None } else { Some(arg2 as usize) };
             match crate::task::process::set_process_cpu_affinity(pid, target_cpu) {
                 Ok(_) => 0,
-                Err(_) => u64::MAX,
+                Err(_) => EINVAL_RET,
             }
         }
         SYS_GETAFFINITY => {
@@ -259,7 +262,7 @@ pub extern "C" fn syscall_dispatcher(
             match crate::task::process::get_process_cpu_affinity(pid) {
                 Some(Some(cpu)) => cpu as u64,
                 Some(None) => u64::MAX, // Any CPU
-                None => (-1i64) as u64,
+                None => ESRCH_RET,
             }
         }
         SYS_MKDIR => crate::syscall_storage::sys_mkdir(arg1),
@@ -267,24 +270,24 @@ pub extern "C" fn syscall_dispatcher(
         SYS_KILL => {
             match crate::task::process::send_signal(arg1, arg2 as u32) {
                 Ok(_) => 0,
-                Err(_) => u64::MAX,
+                Err(_) => ESRCH_RET,
             }
         }
         SYS_SIGACTION => {
             match crate::task::process::register_signal_handler(arg1 as u32, arg2) {
                 Ok(_) => 0,
-                Err(_) => u64::MAX,
+                Err(_) => EINVAL_RET,
             }
         }
         SYS_SIGPROCMASK => {
             match crate::task::process::set_signal_mask(arg1 as u32, arg2 as u32) {
                 Ok(old_mask) => old_mask as u64,
-                Err(_) => u64::MAX,
+                Err(_) => EINVAL_RET,
             }
         }
         _ => {
             serial_println!("[SYSCALL] Unknown syscall number: {}", syscall_num);
-            u64::MAX
+            ENOSYS_RET
         }
     }
 }
@@ -320,7 +323,7 @@ fn sys_ipc_send(ep_id: u64, buf_ptr: u64, len: u64, attach_slot: u64, mode_val: 
     match crate::ipc::raw_ipc_send(ep_id as u32, sender_cap, data, attached_cap, mode) {
         Ok(_) => 0,
         Err(crate::cap::CapError::NoRights) => EACCES,
-        Err(_) => u64::MAX,
+        Err(_) => EIO_RET,
     }
 }
 
@@ -404,7 +407,7 @@ fn sys_ipc_recv(ep_id: u64, buf_ptr: u64, max_len: u64, out_cap_ptr: u64, out_st
     match crate::ipc::raw_ipc_recv(ep_id as u32, receiver_cap) {
         Ok(msg) => copy_ipc_msg_to_user(msg, out_buf, out_cap_ptr, out_status_ptr, max_len),
         Err(crate::cap::CapError::NoRights) => EACCES,
-        Err(_) => u64::MAX,
+        Err(_) => EIO_RET,
     }
 }
 
@@ -432,7 +435,7 @@ fn sys_ipc_try_recv(ep_id: u64, buf_ptr: u64, max_len: u64, out_cap_ptr: u64, ou
         Ok(Some(msg)) => copy_ipc_msg_to_user(msg, out_buf, out_cap_ptr, out_status_ptr, max_len),
         Ok(None) => EAGAIN,
         Err(crate::cap::CapError::NoRights) => EACCES,
-        Err(_) => u64::MAX,
+        Err(_) => EIO_RET,
     }
 }
 
@@ -462,7 +465,7 @@ fn sys_ipc_create_endpoint(capacity: u64) -> u64 {
         Ok(pair) => pair,
         Err(e) => {
             serial_println!("[SYSCALL] SYS_IPC_CREATE_ENDPOINT failed: {:?}", e);
-            return u64::MAX;
+            return ENOMEM_RET;
         }
     };
     serial_println!("[SYSCALL] pid {} created endpoint {}", pid, ep_id);
@@ -536,7 +539,7 @@ fn sys_ioperm(start_port: u64, end_port: u64, enable: u64) -> u64 {
     let pid = crate::task::process::current_pid();
 
     if start_port > end_port || end_port > 65535 {
-        return u64::MAX;
+        return EINVAL_RET;
     }
 
     // Per-device gate (Asama 4): process'in cap_table'ında ObjectKind::Device tipinde
@@ -630,12 +633,12 @@ fn sys_write(fd: u64, buf_ptr: u64, len: u64) -> u64 {
             return len;
         } else {
             crate::serial_println!("[SYSCALL] sys_write Error: Invalid UTF-8");
-            return u64::MAX;
+            return EINVAL_RET;
         }
     }
     
     crate::serial_println!("[SYSCALL] sys_write Error: Unsupported fd {}", fd);
-    u64::MAX
+    EBADF_RET
 }
 
 /// Aşama 6.2: Capability-Gated DMA bölgesi eşleme köprüsü.
@@ -759,14 +762,14 @@ fn sys_ipc_create_slot(dma_fd: u64, offset: u64, len: u64) -> u64 {
         Ok(h) => h,
         Err(e) => {
             serial_println!("[SYSCALL] SYS_IPC_CREATE_SLOT failed: capability store exhausted ({:?})", e);
-            return u64::MAX;
+            return ENOMEM_RET;
         }
     };
     let (kind, object_idx) = match crate::cap::object_identity(slot_cap) {
         Ok(pair) => pair,
         Err(e) => {
             serial_println!("[SYSCALL] SYS_IPC_CREATE_SLOT failed: object_identity {:?}", e);
-            return u64::MAX;
+            return ENOMEM_RET;
         }
     };
     debug_assert_eq!(kind, crate::cap::ObjectKind::Memory);

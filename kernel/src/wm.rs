@@ -2082,58 +2082,117 @@ pub use spark_abi::compositor::{
     COMP_OP_CREATE_WINDOW, COMP_OP_DESTROY_WINDOW, COMP_OP_MOVE_WINDOW, COMP_OP_FOCUS_WINDOW,
 };
 
-/// Ring-3 Compositor & Window Manager IPC Dağıtıcısı (Faz 5.4)
-pub fn dispatch_compositor_request(req: &CompositorRequest) -> CompositorResponse {
+fn wm_err_to_errno(e: WmError) -> u32 {
+    match e {
+        WmError::NotFound | WmError::SurfaceNotFound => spark_abi::errno::ENOENT as u32,
+        WmError::PermissionDenied => spark_abi::errno::EPERM as u32,
+        WmError::InvalidDimensions | WmError::StaleHandle => spark_abi::errno::EINVAL as u32,
+    }
+}
+
+/// Ring-3 Compositor & Window Manager IPC Dağıtıcısı (kimlik doğrulamalı)
+pub fn dispatch_compositor_request_for_caller(
+    caller_pid: u64,
+    req: &CompositorRequest,
+) -> CompositorResponse {
+    if caller_pid != req.client_pid {
+        return CompositorResponse::err(spark_abi::errno::EPERM as u32);
+    }
+
     match req.opcode {
         COMP_OP_CREATE_SURFACE => {
-            match crate::surface::create_surface_for_pid(req.client_pid, req.width, req.height) {
+            let Some(size) = (req.width as u64)
+                .checked_mul(req.height as u64)
+                .and_then(|px| px.checked_mul(4))
+            else {
+                return CompositorResponse::err(spark_abi::errno::EINVAL as u32);
+            };
+            match crate::surface::create_surface_for_pid(caller_pid, req.width, req.height) {
                 Ok(sid) => {
                     let vaddr = crate::surface::USER_SURFACE_BASE;
-                    let size = (req.width as u64) * (req.height as u64) * 4;
                     CompositorResponse::ok_surface(sid as u32, vaddr, size)
                 }
                 Err(_) => CompositorResponse::err(spark_abi::errno::ENOMEM as u32),
             }
         }
         COMP_OP_PRESENT_SURFACE => {
-            match crate::surface::present_surface_for_pid(req.client_pid, req.surface_id as u64, req.damage_x, req.damage_y, req.damage_w, req.damage_h) {
+            match crate::surface::present_surface_for_pid(
+                caller_pid,
+                req.surface_id as u64,
+                req.damage_x,
+                req.damage_y,
+                req.damage_w,
+                req.damage_h,
+            ) {
                 Ok(_) => {
                     let mut wm = WM.lock();
-                    wm.mark_window_damage(req.damage_x as i32, req.damage_y as i32, req.damage_w, req.damage_h);
+                    wm.mark_window_damage(
+                        req.damage_x as i32,
+                        req.damage_y as i32,
+                        req.damage_w,
+                        req.damage_h,
+                    );
                     CompositorResponse::ok_surface(req.surface_id, 0, 0)
                 }
                 Err(_) => CompositorResponse::err(spark_abi::errno::EINVAL as u32),
             }
         }
         COMP_OP_DESTROY_SURFACE => {
-            match crate::surface::destroy_surface_for_pid(req.client_pid, req.surface_id as u64) {
+            match crate::surface::destroy_surface_for_pid(caller_pid, req.surface_id as u64) {
                 Ok(_) => CompositorResponse::ok_surface(req.surface_id, 0, 0),
                 Err(_) => CompositorResponse::err(spark_abi::errno::EINVAL as u32),
             }
         }
         COMP_OP_CREATE_WINDOW => {
             let mut wm = WM.lock();
-            match wm.create_window(req.client_pid, req.surface_id as u64, req.x, req.y, req.width, req.height) {
+            match wm.create_window(
+                caller_pid,
+                req.surface_id as u64,
+                req.x,
+                req.y,
+                req.width,
+                req.height,
+            ) {
                 Ok(wid) => CompositorResponse::ok_window(wid as u32),
-                Err(_) => CompositorResponse::err(spark_abi::errno::ENOMEM as u32),
+                Err(e) => CompositorResponse::err(wm_err_to_errno(e)),
             }
         }
         COMP_OP_DESTROY_WINDOW => {
             let mut wm = WM.lock();
-            let _ = wm.destroy_window(req.client_pid, req.window_id as u64);
-            CompositorResponse::ok_window(req.window_id)
+            match wm.destroy_window(caller_pid, req.window_id as u64) {
+                Ok(()) => CompositorResponse::ok_window(req.window_id),
+                Err(e) => CompositorResponse::err(wm_err_to_errno(e)),
+            }
         }
         COMP_OP_MOVE_WINDOW => {
             let mut wm = WM.lock();
-            let _ = wm.move_window(req.client_pid, req.window_id as u64, req.x, req.y);
-            CompositorResponse::ok_window(req.window_id)
+            match wm.move_window(caller_pid, req.window_id as u64, req.x, req.y) {
+                Ok(()) => CompositorResponse::ok_window(req.window_id),
+                Err(e) => CompositorResponse::err(wm_err_to_errno(e)),
+            }
         }
         COMP_OP_FOCUS_WINDOW => {
             let mut wm = WM.lock();
-            wm.focused_window = Some(req.window_id as u64);
-            CompositorResponse::ok_window(req.window_id)
+            match wm.windows.iter().find(|w| w.window_id == req.window_id as u64) {
+                None => CompositorResponse::err(spark_abi::errno::ENOENT as u32),
+                Some(w) if w.owner_pid != caller_pid => {
+                    CompositorResponse::err(spark_abi::errno::EPERM as u32)
+                }
+                Some(_) => {
+                    wm.focused_window = Some(req.window_id as u64);
+                    CompositorResponse::ok_window(req.window_id)
+                }
+            }
         }
         _ => CompositorResponse::err(spark_abi::errno::ENOSYS as u32),
     }
+}
+
+/// Ring-3 Compositor & Window Manager IPC Dağıtıcısı (Faz 5.4)
+///
+/// Eski çağırıcılar (`regression.rs`) için ince sarmalayıcı; yeni IPC yolları
+/// `dispatch_compositor_request_for_caller` kullanmalıdır.
+pub fn dispatch_compositor_request(req: &CompositorRequest) -> CompositorResponse {
+    dispatch_compositor_request_for_caller(req.client_pid, req)
 }
 

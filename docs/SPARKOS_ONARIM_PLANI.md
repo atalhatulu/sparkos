@@ -44,7 +44,9 @@
 
 ## Aşama 4 — Modülerleştirme, Ölü Kod Temizliği ve Sürüm Hazırlığı
 - [ ] 3.900+ satırlık `kernel/src/task/process.rs` dosyasının mantıksal alt modüllere ayrılması ve ölü makine-kodu demo fonksiyonlarının temizlenmesi
-- [ ] İşlevsiz `legacy-net` / `legacy-fs-inkernel` feature kapılarının ya gerçek ayrım haline getirilmesi ya temizlenmesi
+- [ ] İşlevsiz `legacy-net` / `legacy-fs-inkernel` feature kapılarının ya gerçek ayrım haline getirilmesi ya temizlenmesi (**Faz 3 denetim notu:** `kernel/Cargo.toml` içinde `default = ["legacy-desktop", "legacy-net", "legacy-fs-inkernel"]` olarak tanımlıdırlar, ancak `kernel/src` içinde hiçbir `cfg(feature = "legacy-net")` veya `cfg(feature = "legacy-fs-inkernel")` kullanımı yoktur; hiçbir modülü veya kod yolunu kapılamamaktadırlar.)
+- [ ] `FD_TABLE` (`kernel/src/fd.rs`) hâlâ süreç başına değil tekil küresel 256 yuvalı tablodur (Faz 3'te `0..=2` stdio için ayrılmıştır); süreç başına FD tablosuna geçiş Aşama 4 kapsamındadır.
+- [ ] `SYS_WAITPID` ham `proc.exit_code` değerini döndürdüğü için çıkış kodu ile negatif errno (`-ENOENT`, `-EAGAIN`) arasında olası çakışma mevcuttur (Faz 3'te mevcut `regression-hello` uyumluluğu için korunmuştur).
 - [ ] Tüm belge ve test metriklerinin son kodla %100 eşitlenmesi
 
 ---
