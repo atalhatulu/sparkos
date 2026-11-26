@@ -10,7 +10,7 @@ jobs:
   regression:
     name: Build & QEMU Headless Regression
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
@@ -29,7 +29,7 @@ jobs:
       - name: Install QEMU and dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 qemu-utils libslirp0 python3
+          sudo apt-get install -y qemu-system-x86 qemu-utils libslirp0 python3 binutils
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -50,8 +50,14 @@ jobs:
       - name: Check architectural module dependency boundaries
         run: ./tools/check_deps.sh
 
-      - name: Verify headless build (no default features)
+      - name: Run host unit & invariant tests
         run: |
+          cd host-tests
+          cargo test -- --test-threads=1
+
+      - name: Verify workspace crate checks
+        run: |
+          set -o pipefail
           cargo check -p sparkos --no-default-features --verbose 2>&1 | tee /tmp/check.log || {
             echo "### Cargo Check Failed" >> $GITHUB_STEP_SUMMARY
             echo '```' >> $GITHUB_STEP_SUMMARY
@@ -59,6 +65,25 @@ jobs:
             echo '```' >> $GITHUB_STEP_SUMMARY
             exit 1
           }
+          cargo check -p sparkos
+          cargo check -p spark-abi
+          cargo check -p libspark
+          cargo check -p libspark --features alloc
+
+      - name: Verify SDK examples and hello ELF link
+        run: |
+          for ex in cat echo gui-demo gui-showcase hello ls terminal; do
+            cargo check --manifest-path "sdk/examples/${ex}/Cargo.toml" --target-dir /tmp/sparkos_sdk_ci
+          done
+          cargo rustc --manifest-path sdk/examples/hello/Cargo.toml --release --target x86_64-unknown-none --target-dir /tmp/sparkos_sdk_ci -- -C "link-arg=-T${PWD}/sdk/linker/app.ld"
+          HELLO_ELF="/tmp/sparkos_sdk_ci/x86_64-unknown-none/release/hello"
+          readelf -h "$HELLO_ELF"
+          readelf -l "$HELLO_ELF"
+          readelf -h "$HELLO_ELF" | grep -Eq "Entry point address:[[:space:]]*0x40000000"
+          if readelf -l "$HELLO_ELF" | grep -Eq '(^|[[:space:]])RWE([[:space:]]|$)'; then
+            echo "::error::hello ELF contains RWX (RWE) segment"
+            exit 1
+          fi
 
       - name: Build bootimage with kernel-regression
         run: |
@@ -76,10 +101,13 @@ jobs:
           echo "Created binaries:"
           find target -name "*.bin" || true
 
-      - name: Run QEMU headless regression smoke test
+      - name: Run QEMU headless regression smoke test (2-CPU / 256M)
         run: |
-          BIN_PATH=$(find target kernel/target -name "bootimage-*.bin" 2>/dev/null | head -n 1)
-          if [ -z "$BIN_PATH" ]; then
+          BIN_PATH="target/x86_64-unknown-none/debug/bootimage-sparkos.bin"
+          if [ ! -f "$BIN_PATH" ]; then
+            BIN_PATH=$(find target -name "bootimage-*.bin" 2>/dev/null | head -n 1 || true)
+          fi
+          if [ -z "$BIN_PATH" ] || [ ! -f "$BIN_PATH" ]; then
             echo "::error::No bootimage binary found in target directories"
             exit 1
           fi
@@ -87,21 +115,48 @@ jobs:
           python3 tools/qemu_smoke.py \
             --image "$BIN_PATH" \
             --disk disk.img \
-            --output scratch/ci_test \
+            --output /tmp/ci_qemu_2cpu \
             --regression \
+            --cpus 2 \
+            --memory 256M \
             --timeout 180 || {
-              ERR=$(head -n 5 scratch/ci_test/qemu.log 2>/dev/null | tr '\n' ' ')
-              echo "::error::QEMU failed: $ERR"
-              echo "### QEMU Log:"
-              cat scratch/ci_test/qemu.log 2>/dev/null || true
+              ERR=$(head -n 5 /tmp/ci_qemu_2cpu/qemu.log 2>/dev/null | tr '\n' ' ')
+              echo "::error::QEMU 2-CPU failed: $ERR"
+              echo "### QEMU 2-CPU Log:"
+              cat /tmp/ci_qemu_2cpu/qemu.log 2>/dev/null || true
               echo "### Serial Log (tail):"
-              tail -n 100 scratch/ci_test/serial.log 2>/dev/null || true
+              tail -n 100 /tmp/ci_qemu_2cpu/serial.log 2>/dev/null || true
               exit 1
             }
+          grep "\[REGRESSION\] PASS" /tmp/ci_qemu_2cpu/serial.log
+          grep "\[REGRESSION\] ALL PASS" /tmp/ci_qemu_2cpu/serial.log
 
-      - name: Verify regression golden log matches
+      - name: Run QEMU headless regression smoke test (1-CPU / 128M)
         run: |
-          grep "\[REGRESSION\] PASS" scratch/ci_test/serial.log > current_regression.log
-          echo "Current regression passes:"
-          cat current_regression.log
-          grep "\[REGRESSION\] ALL PASS" scratch/ci_test/serial.log
+          BIN_PATH="target/x86_64-unknown-none/debug/bootimage-sparkos.bin"
+          if [ ! -f "$BIN_PATH" ]; then
+            BIN_PATH=$(find target -name "bootimage-*.bin" 2>/dev/null | head -n 1 || true)
+          fi
+          if [ -z "$BIN_PATH" ] || [ ! -f "$BIN_PATH" ]; then
+            echo "::error::No bootimage binary found in target directories"
+            exit 1
+          fi
+          echo "Using bootimage: $BIN_PATH"
+          python3 tools/qemu_smoke.py \
+            --image "$BIN_PATH" \
+            --disk disk.img \
+            --output /tmp/ci_qemu_1cpu \
+            --regression \
+            --cpus 1 \
+            --memory 128M \
+            --timeout 180 || {
+              ERR=$(head -n 5 /tmp/ci_qemu_1cpu/qemu.log 2>/dev/null | tr '\n' ' ')
+              echo "::error::QEMU 1-CPU failed: $ERR"
+              echo "### QEMU 1-CPU Log:"
+              cat /tmp/ci_qemu_1cpu/qemu.log 2>/dev/null || true
+              echo "### Serial Log (tail):"
+              tail -n 100 /tmp/ci_qemu_1cpu/serial.log 2>/dev/null || true
+              exit 1
+            }
+          grep "\[REGRESSION\] PASS" /tmp/ci_qemu_1cpu/serial.log
+          grep "\[REGRESSION\] ALL PASS" /tmp/ci_qemu_1cpu/serial.log

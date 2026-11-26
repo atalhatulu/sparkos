@@ -13,7 +13,7 @@ exclude = [
     "sdk/examples/ls",
     "sdk/examples/terminal",
     "sdk/libspark_ui",
-    "scratch/cap_test",
+    "host-tests",
 ]
 default-members = ["kernel"]
 resolver = "2"
