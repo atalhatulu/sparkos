@@ -160,10 +160,7 @@ pub fn map_user_page(virt: u64, writable: bool) -> Result<u64, &'static str> {
 
     let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
     if writable {
-        flags |= PageTableFlags::WRITABLE;
-        if virt >= USER_ADDR_BASE + 0x2000 || virt < USER_ADDR_BASE {
-            flags |= PageTableFlags::NO_EXECUTE;
-        }
+        flags |= PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
     }
     unsafe {
         // parent_table_flags ara katman (L3/L2/L1) girişlerine yazılır; boş bırakılırsa
@@ -238,10 +235,7 @@ pub fn map_user_phys_range_in_cr3(
 
     let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
     if writable {
-        flags |= PageTableFlags::WRITABLE;
-        if virt >= USER_ADDR_BASE + 0x2000 || virt < USER_ADDR_BASE {
-            flags |= PageTableFlags::NO_EXECUTE;
-        }
+        flags |= PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
     }
     let parent = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::WRITABLE;
 
@@ -591,10 +585,7 @@ pub fn map_user_page_in_cr3(cr3: u64, virt: u64, writable: bool) -> Result<u64, 
 
     let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE | PageTableFlags::BIT_9;
     if writable {
-        flags |= PageTableFlags::WRITABLE;
-        if virt >= USER_ADDR_BASE + 0x2000 || virt < USER_ADDR_BASE {
-            flags |= PageTableFlags::NO_EXECUTE;
-        }
+        flags |= PageTableFlags::WRITABLE | PageTableFlags::NO_EXECUTE;
     }
     unsafe {
         // Aynı kök neden: parent_table_flags boş kalırsa ara katman girişleri

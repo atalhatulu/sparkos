@@ -825,38 +825,63 @@ impl WindowManager {
         let remaining_windows = self.windows.iter().any(|w| w.owner_pid == caller_pid);
         // A process closing its own last window is still executing on its
         // kernel stack. Leave its PCB/address space alive until SYS_EXIT.
-        let should_terminate = !remaining_windows
-            && crate::task::process::current_pid() != caller_pid
-            && crate::task::process::SCHEDULER.lock().get_process(caller_pid)
-                .map(|p| p.kind == crate::task::process::ProcessKind::UIBound).unwrap_or(false);
-        let can_purge = if should_terminate {
-            crate::surface::cleanup_surfaces_for_pid(caller_pid);
-            crate::task::process::release_process_address_space(caller_pid)
-        } else { false };
-        {
+        //
+        // CRITICAL: Mark the terminating target `exited = true` under SCHEDULER
+        // BEFORE releasing its CR3 address space so a timer IRQ can never
+        // context-switch back into a freed page table, and perform all external
+        // resource teardown outside the SCHEDULER leaf lock.
+        let mut taken_caps: alloc::vec::Vec<(u32, crate::cap::CapHandle)> = alloc::vec::Vec::new();
+        let should_terminate = {
             let mut sched = crate::task::process::SCHEDULER.lock();
-            let mut need_purge = false;
+            let mut terminate = false;
             if let Some(proc) = sched.get_process_mut(caller_pid) {
                 proc.decrement_window_count();
                 proc.owned_windows.retain(|&wid| wid != window_id);
 
-                // If process is UI-bound and has no remaining windows, mark it exited
-                if can_purge {
+                if !remaining_windows
+                    && crate::task::process::current_pid() != caller_pid
+                    && proc.kind == crate::task::process::ProcessKind::UIBound
+                {
+                    proc.state = crate::task::process::ProcessState::Exiting;
+                    proc.exited = true;
+                    taken_caps = core::mem::take(&mut proc.cap_table);
+                    terminate = true;
+                }
+            }
+            terminate
+        };
+
+        let can_purge = if should_terminate {
+            crate::surface::cleanup_surfaces_for_pid(caller_pid);
+            let released = crate::task::process::release_process_address_space(caller_pid);
+            crate::cap::destroy_process_cspace(&mut taken_caps);
+            crate::ipc::hangup_channel_for_pid(caller_pid as u32);
+            released
+        } else {
+            false
+        };
+
+        let purged = {
+            let mut sched = crate::task::process::SCHEDULER.lock();
+            let need_purge = if can_purge {
+                if let Some(proc) = sched.get_process_mut(caller_pid) {
                     proc.state = crate::task::process::ProcessState::Exited;
                     proc.exited = true;
                     proc.reaped = true;
-                    crate::cap::destroy_process_cspace(&mut proc.cap_table);
-                    crate::ipc::hangup_channel_for_pid(caller_pid as u32);
-                    need_purge = true;
                 }
-            } else if !remaining_windows {
-                need_purge = true;
-            }
+                true
+            } else {
+                !remaining_windows && sched.get_process(caller_pid).is_none()
+            };
 
             if need_purge {
                 sched.purge_pid(caller_pid);
-                crate::task::PROCESS_LIST.lock().remove(&caller_pid);
             }
+            need_purge
+        };
+
+        if purged {
+            crate::task::PROCESS_LIST.lock().remove(&caller_pid);
         }
 
         if !remaining_windows {

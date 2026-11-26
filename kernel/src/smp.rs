@@ -42,6 +42,7 @@ pub struct PerCpuBlock {
     pub ticks_left: core::sync::atomic::AtomicU32,
     pub preemption_enabled: core::sync::atomic::AtomicBool,
     pub irq_locks_held: core::sync::atomic::AtomicUsize,
+    pub irq_restore_if: core::sync::atomic::AtomicBool,
 }
 
 unsafe impl Sync for PerCpuBlock {}
@@ -59,6 +60,7 @@ impl PerCpuBlock {
             ticks_left: core::sync::atomic::AtomicU32::new(5),
             preemption_enabled: core::sync::atomic::AtomicBool::new(false),
             irq_locks_held: core::sync::atomic::AtomicUsize::new(0),
+            irq_restore_if: core::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -133,6 +135,34 @@ pub fn irq_locks_held() -> usize {
         this_cpu().irq_locks_held.load(core::sync::atomic::Ordering::Relaxed)
     } else {
         PER_CPU_BLOCKS[0].irq_locks_held.load(core::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[inline]
+pub fn inc_irq_locks_with_if(was_enabled: bool) {
+    let block = if GS_INITIALIZED.load(core::sync::atomic::Ordering::Relaxed) {
+        this_cpu()
+    } else {
+        &PER_CPU_BLOCKS[0]
+    };
+    let prev = block.irq_locks_held.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    if prev == 0 {
+        block.irq_restore_if.store(was_enabled, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub fn dec_irq_locks_and_should_enable() -> bool {
+    let block = if GS_INITIALIZED.load(core::sync::atomic::Ordering::Relaxed) {
+        this_cpu()
+    } else {
+        &PER_CPU_BLOCKS[0]
+    };
+    let prev = block.irq_locks_held.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+    if prev == 1 {
+        block.irq_restore_if.swap(false, core::sync::atomic::Ordering::Relaxed)
+    } else {
+        false
     }
 }
 
@@ -425,8 +455,8 @@ pub fn setup_ap_trampoline(trampoline_addr: u32, cpu_id: usize, apic_id: u8) {
         core::ptr::copy_nonoverlapping(pm_code.as_ptr(), (trampoline_virt + 0x30) as *mut u8, pm_code.len());
 
         // 6. Code at 0x8200 (64-bit Long Mode)
-        let lm_code: [u8; 36] = [
-            0x48, 0xC7, 0xC4, 0x00, 0x8F, 0x00, 0x00,       // mov rsp, 0x8F00
+        let lm_code: [u8; 37] = [
+            0x48, 0x8B, 0x24, 0x25, 0x88, 0x81, 0x00, 0x00, // mov rsp, [0x8188] (permanent PER_CPU_KERNEL_STACKS top)
             0x48, 0x8B, 0x3C, 0x25, 0x98, 0x81, 0x00, 0x00, // mov rdi, [0x8198] (cpu_id)
             0x48, 0x8B, 0x34, 0x25, 0xA0, 0x81, 0x00, 0x00, // mov rsi, [0x81A0] (apic_id)
             0x48, 0x8B, 0x04, 0x25, 0x90, 0x81, 0x00, 0x00, // mov rax, [0x8190] (ap_kernel_entry)
@@ -451,18 +481,14 @@ pub static TSC_END_1: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomic
 pub static STRESS_READY_1: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 pub fn ap_kernel_entry(cpu_id: usize, apic_id: u8) {
     unsafe {
-        // Write Long Mode entry confirmation marker
-        core::ptr::write_volatile((0x8000 + crate::memory::PHYS_OFFSET + 0x1F8) as *mut u32, 0x11112222);
-        core::ptr::write_volatile(0x81F8 as *mut u32, 0x11112222);
-
         // 1. AP GDT and TSS initialization
         crate::gdt::init_cpu_gdt_tss(cpu_id);
 
-        // 2. AP IDT initialization
-        crate::interrupts::load_cpu_idt();
-
-        // 3. Setup per-CPU GS base
+        // 2. Setup per-CPU GS base immediately after GDT reload
         setup_per_cpu_for(cpu_id, apic_id);
+
+        // 3. AP IDT initialization
+        crate::interrupts::load_cpu_idt();
 
         // 4. Initialize CPU Security (SMEP)
         crate::memory::init_cpu_security();
@@ -473,10 +499,13 @@ pub fn ap_kernel_entry(cpu_id: usize, apic_id: u8) {
         let cr4_val = x86_64::registers::control::Cr4::read_raw();
         crate::serial_println!("[AP] CPU {}: online, TSS loaded (STR={:#x}), SMEP active (CR4={:#x})", cpu_id, str_val, cr4_val);
 
+        // 6. Signal BSP after all AP init and serial logging are complete so
+        // BSP can safely unmap the low-memory trampoline page.
+        core::ptr::write_volatile((0x8000 + crate::memory::PHYS_OFFSET + 0x1F8) as *mut u32, 0x11112222);
 
-        // 6. AP remains online and ready
+        // 7. Park AP cleanly in low-power HLT state (interrupts remain disabled until SMP scheduling is enabled)
         loop {
-            core::hint::spin_loop();
+            x86_64::instructions::hlt();
         }
     }
 }

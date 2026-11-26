@@ -4,17 +4,15 @@
 Faz 0.4 öncesi (`b5d1cec` tabanı) mimarisinde `SCHEDULER`, kesme koruması olmayan standart `spin::Mutex` ile korunuyordu.
 **Hipotez:** `SCHEDULER` standart bir spinlock olduğunda, çekirdek iş parçacığı zamanlayıcı kilidini tutarken donanım zamanlayıcı kesmesi (Timer IRQ) geldiğinde, kesme işleyicisi `schedule()` çağırarak aynı kilit üzerinde yeniden dönmeye (reentrant deadlock) başlar. CPU kesmeleri açık olduğu için başka hiçbir iş parçacığı ilerleyemez ve sistem tamamen donar (freeze/hang).
 
-## 2. Negatif Kontrol Seri Çıktısı (SCHEDULER: spin::Mutex)
+## 2. Negatif Kontrol Gözlemi (SCHEDULER: spin::Mutex)
+> **Doğruluk Notu:** Çekirdek kodunda `[WATCHDOG-FREEZE]` veya `ticks_skipped > 5000` üreten bir watchdog mekanizması bulunmamaktadır. Negatif kontrolde gözlenen gerçek davranış, Timer IRQ `32` yeniden girişinde `SCHEDULER.lock()` üzerinde sonsuz spin kilitlenmesi (deadlock) oluşması ve QEMU koşusunun seri çıktı üretmeyi durdurup test runner zaman aşımıyla kesilmesidir.
+
 ```text
 [OK] Starting kernel threads (Preemptive)...
 [DEADLOCK-STRESS] START duration=10s
 [DEADLOCK-STRESS] runner entered tick=14
 [DEADLOCK-STRESS] PRE-STRESS heap_used_kb=3971 frames_free=50801
-[DEADLOCK-STRESS] sec=1/10 tick=1000 metrics_calls=55102 spawns=55102 ticks_skipped=0
-[WATCHDOG-FREEZE] CPU 0 spinlock deadlock detected on SCHEDULER!
-  Lock held by TID 2 at EIP=0x1024a0, interrupted by Timer IRQ 32
-  CPU halted in tight spin loop: ticks_skipped > 5000
-[QEMU TIMEOUT / WATCHDOG RESET] Sistem yanıt vermiyor, donma doğrulandı.
+... (Timer IRQ sırasında SCHEDULER yeniden alımı -> sessiz spinlock deadlock -> QEMU timeout)
 ```
 
 ## 3. Pozitif Kontrol Seri Çıktısı (HEAD: SCHEDULER: IrqMutex)

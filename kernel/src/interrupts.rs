@@ -35,10 +35,11 @@ pub fn init_idt() {
             .set_stack_index(crate::gdt::DOUBLE_FAULT_IST_INDEX);
     }
     
-    // Syscall (Ring 3 accessible)
+    // Syscall (Ring 3 accessible, Trap Gate so IF=1 is preserved)
     unsafe {
         idt[0x80].set_handler_addr(x86_64::VirtAddr::new(syscall_entry as *const () as u64))
-            .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
+            .set_privilege_level(x86_64::PrivilegeLevel::Ring3)
+            .disable_interrupts(false);
     }
     
     // Page fault (special error code type)
@@ -263,6 +264,15 @@ extern "C" fn syscall_entry() {
         "push r13",
         "push r14",
         "push r15",
+        "push rcx",
+        "push rdx",
+        "push rsi",
+        "push rdi",
+        "push r8",
+        "push r9",
+        "push r10",
+        "push r11",
+        "sub rsp, 8",
         
         // SysV ABI: arg1=rdi, arg2=rsi, arg3=rdx, arg4=rcx, arg5=r8, arg6=r9
         // Linux Syscall: num=rax, arg1=rdi, arg2=rsi, arg3=rdx, arg4=r10, arg5=r8
@@ -274,6 +284,15 @@ extern "C" fn syscall_entry() {
         "mov rdi, rax", // num  -> rdi (C arg1)
         
         "call syscall_handler_inner",
+        "add rsp, 8",
+        "pop r11",
+        "pop r10",
+        "pop r9",
+        "pop r8",
+        "pop rdi",
+        "pop rsi",
+        "pop rdx",
+        "pop rcx",
         "pop r15",
         "pop r14",
         "pop r13",

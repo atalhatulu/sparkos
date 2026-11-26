@@ -5,6 +5,11 @@ edition = "2021"
 authors = ["SparkOS Team"]
 description = "Official Userspace SDK & Runtime Library for SparkOS"
 
+[features]
+default = []
+alloc = []
+standalone-entry = []
+
 [dependencies]
 spark-abi = { path = "../spark-abi" }
 spin = { version = "0.9", features = ["mutex"] }

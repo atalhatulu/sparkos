@@ -35,7 +35,7 @@ fn sys_write(fd: u64, buf: &[u8]) -> u64 {
 }
 
 /// Application entry point
-#[no_mangle]
+#[cfg_attr(feature = "standalone-entry", no_mangle)]
 pub extern "C" fn _start() -> ! {
     let msg = b"Hello from SparkOS userspace!\n";
     sys_write(1, msg);

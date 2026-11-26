@@ -43,6 +43,9 @@ impl MemObject {
             if let Some(frame) = crate::memory::user_alloc_frame() {
                 frames.push(PhysAddr::new(frame.start_address().as_u64()));
             } else {
+                for f in frames {
+                    crate::memory::user_free_frame(PhysFrame::containing_address(f));
+                }
                 return Err("Out of physical frames");
             }
         }
@@ -86,8 +89,7 @@ pub fn mem_create(pages: usize, flags: u32, pid: u64) -> cap::Result<CapHandle> 
     let handle = match cap::create_object(ObjectKind::MemObject) {
         Ok(h) => h,
         Err(e) => {
-            crate::task::process::uncharge_process_memory(pid, bytes);
-            // obj drop ile ayrılan sayfaları otomatik iade eder
+            // obj drop ile hem ayrılan sayfaları hem de kotayı tek sefer iade eder
             return Err(e);
         }
     };
@@ -95,7 +97,6 @@ pub fn mem_create(pages: usize, flags: u32, pid: u64) -> cap::Result<CapHandle> 
     let (_, obj_idx) = match cap::object_identity(handle) {
         Ok(info) => info,
         Err(e) => {
-            crate::task::process::uncharge_process_memory(pid, bytes);
             let _ = cap::revoke(handle);
             let _ = cap::close(handle);
             return Err(e);

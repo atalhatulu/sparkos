@@ -36,18 +36,20 @@ Seviye 7: Çizelgeleyici ve İş Parçacığı Tablosu (SCHEDULER - YAPRAK KİL�
 
 | Kilit Adı | Dosya | Tür | IRQ Erişimi (Doğrudan/Dolaylı) | Alındığı Bağlamlar | Sıra Seviyesi | IrqMutex Durumu |
 |---|---|---|---|---|:---:|:---:|
+| `FIRST_EXEC_PIDS` | `src/syscall.rs` | `IrqMutex<Vec<u64>>` | Hayır | İlk kullanıcı entrypoint izleme | 1 | Standart (`IrqMutex`) |
 | `WRITE_LOCK` | `src/vga_buffer.rs` | `IrqMutex<VgaWriter>` | Evet (Panic, Clock task, VGA log) | Ekrana yazı yazma | 1 | **ZORUNLU (IrqMutex)** |
 | `SERIAL` | `src/serial.rs` | `IrqMutex<Option<SerialPort>>`| Evet (Panic dump, debug logları) | COM1 seri port çıktısı | 1 | **ZORUNLU (IrqMutex)** |
 | `TRACE_RING` | `src/ktrace.rs` | `IrqMutex<RingBuffer>` | Evet (User-fault loglama) | Çekirdek izleme halkası | 1 | **ZORUNLU (IrqMutex)** |
 | `CRASH_REPORTER` | `src/crash_reporter.rs` | `IrqMutex<CrashReporter>` | Evet (Panic crash dump) | Çökme kaydı | 1 | **ZORUNLU (IrqMutex)** |
-| `WM` | `src/wm.rs` | `IrqMutex<WindowManager>` | Evet (Mouse click, desktop damage) | Pencere yönetimi, kompozisyon | 2 | **ZORUNLU (IrqMutex)** |
+| `WM` | `src/wm.rs` | `SleepMutex<WindowManager>` | Hayır (compositor thread / syscall) | Pencere yönetimi, kompozisyon | 2 | **SleepMutex (IF=1)** |
 | `SURFACE_REGISTRY`| `src/surface.rs` | `RwLock<Vec<SurfaceInfo>>` | Hayır | Yüzey tahsisi, serbest bırakma | 2 | Standart |
 | `GPU_MANAGER` | `src/gpu.rs` | `IrqMutex<GpuManager>` | Hayır | GPU arayüzü | 2 | Standart |
 | `VIRTIO_GPU` | `src/gpu_virtio.rs` | `IrqMutex<VirtioGpuDevice>` | Hayır | Virtio GPU MMIO/PCI | 2 | Standart |
 | `APP_MANAGER` | `src/app_manager.rs` | `IrqMutex<ApplicationManager>`| Hayır | Uygulama yaşam döngüsü | 2 | Standart |
 | `USER_FRAME_ALLOC`| `src/memory.rs` | `IrqMutex<Option<FramePool>>`| Evet (Page fault CoW işleme) | User frame alloc, free, stats | 3 | **ZORUNLU (IrqMutex)** |
 | `COW_PAGES` | `src/memory.rs` | `IrqMutex<BTreeMap<..>>` | Evet (Page fault handler CoW yolu) | CoW fault, register_cow_page | 3 | **ZORUNLU (IrqMutex)** |
-| `VFS` | `src/fs.rs` | `IrqMutex<FsNode>` | Hayır | Dosya sistemi işlemleri | 3 | Standart |
+| `MEM_OBJECT_STORE`| `src/mem_object.rs` | `IrqMutex<BTreeMap<..>>` | Hayır | MemObject yaşam döngüsü, haritalama | 3 | Standart (`IrqMutex`) |
+| `VFS` | `src/fs.rs` | `SleepMutex<FsNode>` | Hayır | Dosya sistemi işlemleri | 3 | **SleepMutex (IF=1)** |
 | `BLOCK_CACHE` | `src/fs.rs` | `IrqMutex<BlockCache>` | Hayır | Disk blok önbelleği | 3 | Standart |
 | `DATA_DRIVE` | `src/ata.rs` | `IrqMutex<AtaDrive>` | Hayır | ATA PIO disk okuma/yazma | 3 | Standart |
 | `MOUSE` | `src/mouse.rs` | `IrqMutex<MouseState>` | Evet (Mouse IRQ 12) | Mouse interrupt işleme | 3 | **ZORUNLU (IrqMutex)** |
@@ -58,6 +60,7 @@ Seviye 7: Çizelgeleyici ve İş Parçacığı Tablosu (SCHEDULER - YAPRAK KİL�
 | `INPUT_QUEUES` | `src/input.rs` | `IrqMutex<BTreeMap<..>>` | Evet (Mouse/Keyboard yönlendirme) | Girdi olay dağıtımı | 4 | **ZORUNLU (IrqMutex)** |
 | `KERNEL_INPUT_OWNERS`| `src/input.rs` | `IrqMutex<BTreeSet<..>>` | Evet (Input dispatch) | Giriş odağı | 4 | **ZORUNLU (IrqMutex)** |
 | `FD_TABLE` | `src/fd.rs` | `IrqMutex<FdTable>` | Hayır | Syscall open/close/read/write | 4 | Standart |
+| `SERVICE_MANAGER` | `src/service.rs` | `IrqMutex<ServiceManager>`| Hayır | Ring-3 servis kaydı, keşfi, yeniden başlatma | 4 | Standart (`IrqMutex`) |
 | `SOCKET_TABLE` | `src/net_socket.rs` | `IrqMutex<SocketTable>` | Hayır | Ağ soket syscall'ları | 4 | Standart |
 | `STATE` (Cap Core)| `src/cap.rs` | `IrqMutex<Option<CoreState>>`| Evet (Timer `expire_lent_capabilities` -> `revoke`) | Cap create, transfer, lend, grant, revoke, syscall | 5 | **ZORUNLU (IrqMutex)** |
 | `LEND_EXPIRIES` | `src/cap.rs` | `IrqMutex<BTreeMap<..>>` | Evet (Timer IRQ) | `lend`, `expire_lent_capabilities` | 5 | **ZORUNLU (IrqMutex)** |

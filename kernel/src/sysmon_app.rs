@@ -124,7 +124,8 @@ pub fn spawn_sysmon_app(name: &str) -> Result<u64, &'static str> {
     let cr3 = address_space.cr3();
     let code = crate::terminal_app::terminal_machine_code();
     let code_base = crate::memory::USER_ADDR_BASE;
-    crate::memory::map_user_region_in_cr3(cr3, code_base, 0x3000, true)?;
+    crate::memory::map_user_region_in_cr3(cr3, code_base, 0x2000, false)?;
+    crate::memory::map_user_region_in_cr3(cr3, code_base + 0x2000, 0x1000, true)?;
     crate::memory::write_user_region_in_cr3(cr3, code_base, &code, 0x1000);
 
     let stack_base = crate::memory::USER_STACK_TOP - 4096;

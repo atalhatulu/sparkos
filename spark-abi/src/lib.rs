@@ -16,9 +16,18 @@ pub mod errno {
     pub const EDQUOT: u64 = 122;
     pub const EQUOTA: u64 = 122;
 
-    pub const EFAULT_RET: u64 = (-14i64) as u64;
-    pub const EACCES_RET: u64 = (-13i64) as u64;
+    pub const EPERM_RET: u64 = (-1i64) as u64;
+    pub const ENOENT_RET: u64 = (-2i64) as u64;
+    pub const ESRCH_RET: u64 = (-3i64) as u64;
+    pub const EINTR_RET: u64 = (-4i64) as u64;
+    pub const EIO_RET: u64 = (-5i64) as u64;
+    pub const EBADF_RET: u64 = (-9i64) as u64;
     pub const EAGAIN_RET: u64 = (-11i64) as u64;
+    pub const ENOMEM_RET: u64 = (-12i64) as u64;
+    pub const EACCES_RET: u64 = (-13i64) as u64;
+    pub const EFAULT_RET: u64 = (-14i64) as u64;
+    pub const EINVAL_RET: u64 = (-22i64) as u64;
+    pub const ENOSYS_RET: u64 = (-38i64) as u64;
     pub const EQUOTA_RET: u64 = (-122i64) as u64;
 }
 

@@ -165,6 +165,7 @@ impl<T> Mutex<T> {
 /// Kesmeler açıkken ve hiçbir IrqMutex tutulmuyorken kullanılmalıdır.
 pub struct SleepMutex<T> {
     locked: core::sync::atomic::AtomicBool,
+    waiters: core::sync::atomic::AtomicUsize,
     queue: crate::task::process::WaitQueue,
     data: core::cell::UnsafeCell<T>,
 }
@@ -174,10 +175,10 @@ unsafe impl<T: Send> Send for SleepMutex<T> {}
 
 pub struct SleepMutexGuard<'a, T> {
     mutex: &'a SleepMutex<T>,
+    _not_send: core::marker::PhantomData<*mut ()>,
 }
 
-unsafe impl<T: Send> Sync for SleepMutexGuard<'_, T> {}
-unsafe impl<T: Send> Send for SleepMutexGuard<'_, T> {}
+unsafe impl<T: Sync> Sync for SleepMutexGuard<'_, T> {}
 
 impl<T> core::ops::Deref for SleepMutexGuard<'_, T> {
     type Target = T;
@@ -194,9 +195,11 @@ impl<T> core::ops::DerefMut for SleepMutexGuard<'_, T> {
 
 impl<T> Drop for SleepMutexGuard<'_, T> {
     fn drop(&mut self) {
-        self.mutex.locked.store(false, Ordering::Release);
-        let mut s = crate::task::process::SCHEDULER.lock();
-        self.mutex.queue.wake_one(&mut s);
+        self.mutex.locked.store(false, Ordering::SeqCst);
+        if self.mutex.waiters.load(Ordering::SeqCst) > 0 {
+            let mut s = crate::task::process::SCHEDULER.lock();
+            self.mutex.queue.wake_one(&mut s);
+        }
     }
 }
 
@@ -204,6 +207,7 @@ impl<T> SleepMutex<T> {
     pub const fn new(data: T) -> Self {
         Self {
             locked: core::sync::atomic::AtomicBool::new(false),
+            waiters: core::sync::atomic::AtomicUsize::new(0),
             queue: crate::task::process::WaitQueue::new(),
             data: core::cell::UnsafeCell::new(data),
         }
@@ -211,7 +215,10 @@ impl<T> SleepMutex<T> {
 
     pub fn try_lock(&self) -> Option<SleepMutexGuard<'_, T>> {
         if self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-            Some(SleepMutexGuard { mutex: self })
+            Some(SleepMutexGuard {
+                mutex: self,
+                _not_send: core::marker::PhantomData,
+            })
         } else {
             None
         }
@@ -233,7 +240,10 @@ impl<T> SleepMutex<T> {
         let mut spins = 0;
         while spins < 32 {
             if self.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-                return SleepMutexGuard { mutex: self };
+                return SleepMutexGuard {
+                    mutex: self,
+                    _not_send: core::marker::PhantomData,
+                };
             }
             core::hint::spin_loop();
             spins += 1;
@@ -242,25 +252,34 @@ impl<T> SleepMutex<T> {
         // 2. Kilit alınamadı; eğer kesmeler açıksa WaitQueue üzerinde uyu
         loop {
             if self.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-                return SleepMutexGuard { mutex: self };
+                return SleepMutexGuard {
+                    mutex: self,
+                    _not_send: core::marker::PhantomData,
+                };
             }
 
             if crate::sync::irq_locks_held() == 0 && x86_64::instructions::interrupts::are_enabled() {
+                self.waiters.fetch_add(1, Ordering::SeqCst);
                 {
                     let mut s = crate::task::process::SCHEDULER.lock();
                     self.queue.prepare_wait(&mut s, crate::task::process::BlockReason::Generic);
                 }
                 // Yarış durumu kontrolü: prepare_wait ile kilit boşalmış olabilir
-                if self.locked.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+                if self.locked.compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed).is_ok() {
                     let mut s = crate::task::process::SCHEDULER.lock();
                     self.queue.finish_wait(&mut s);
-                    return SleepMutexGuard { mutex: self };
+                    self.waiters.fetch_sub(1, Ordering::Release);
+                    return SleepMutexGuard {
+                        mutex: self,
+                        _not_send: core::marker::PhantomData,
+                    };
                 }
                 crate::task::process::schedule();
                 {
                     let mut s = crate::task::process::SCHEDULER.lock();
                     self.queue.finish_wait(&mut s);
                 }
+                self.waiters.fetch_sub(1, Ordering::Release);
             } else {
                 core::hint::spin_loop();
             }

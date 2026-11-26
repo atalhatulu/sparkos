@@ -4,6 +4,17 @@ members = [
     "libspark",
     "kernel",
 ]
+exclude = [
+    "sdk/examples/cat",
+    "sdk/examples/echo",
+    "sdk/examples/gui-demo",
+    "sdk/examples/gui-showcase",
+    "sdk/examples/hello",
+    "sdk/examples/ls",
+    "sdk/examples/terminal",
+    "sdk/libspark_ui",
+    "scratch/cap_test",
+]
 default-members = ["kernel"]
 resolver = "2"
 

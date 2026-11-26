@@ -39,7 +39,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-libspark = { path = "$SPARKOS_ROOT/sdk/libspark" }
+libspark = { path = "$SPARKOS_ROOT/libspark" }
 
 [[bin]]
 name = "$app_name"

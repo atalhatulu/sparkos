@@ -991,17 +991,16 @@ extern "C" fn switch_context(current: *mut RegisterContext, next: *const Registe
             "mov r15, [rsi + 40]",
             "mov rdx, [rsi + 48]", // pre-load next RSP
             "mov rcx, [rsi + 56]", // pre-load next RIP
-            // Restore RFLAGS
-            "mov rax, [rsi + 72]",
-            "push rax",
-            "popfq",
+            "mov r8,  [rsi + 72]", // pre-load next RFLAGS
             // Load the next process's address space (CR3) if set (nonzero).
             "mov rax, [rsi + 64]",
             "test rax, rax",
             "jz 1f",
             "mov cr3, rax",
             "1:",
-            "mov rsp, rdx",
+            "mov rsp, rdx",        // switch to next stack BEFORE restoring RFLAGS/IF
+            "push r8",
+            "popfq",
             "jmp rcx", // resume next process
         )
 }
@@ -1018,17 +1017,17 @@ extern "C" fn jump_to_initial(next: *const RegisterContext) -> ! {
             "mov r13, [rdi + 24]",
             "mov r14, [rdi + 32]",
             "mov r15, [rdi + 40]",
-            "mov rax, [rdi + 72]",
-            "push rax",
-            "popfq",
+            "mov rdx, [rdi + 48]",
+            "mov rcx, [rdi + 56]",
+            "mov r8,  [rdi + 72]",
             "mov rax, [rdi + 64]",
             "test rax, rax",
             "jz 1f",
             "mov cr3, rax",
             "1:",
-            "mov rdx, [rdi + 48]",
-            "mov rcx, [rdi + 56]",
             "mov rsp, rdx",
+            "push r8",
+            "popfq",
             "jmp rcx",
         )
 }
@@ -1492,6 +1491,15 @@ pub fn timer_tick() {
 
     if expired_quantum || has_waking {
         if let Some(s) = SCHEDULER.try_lock() {
+            let cpu_id = crate::smp::current_cpu_id();
+            let is_exiting = s
+                .current_for_cpu(cpu_id)
+                .and_then(|pid| s.table.get(&pid))
+                .map(|p| p.state == ProcessState::Exiting)
+                .unwrap_or(false);
+            if is_exiting {
+                return;
+            }
             schedule_internal(s, None);
         } else {
             TICKS_SKIPPED.fetch_add(1, Ordering::Relaxed);
@@ -1640,8 +1648,10 @@ fn schedule_internal(mut s: crate::sync::IrqGuard<'static, Scheduler>, hint_next
         if let Some(cur) = prev_pid {
             if let Some(p) = s.table.get_mut(&cur) {
                 p.check_stack_canary();
-                if p.state == ProcessState::Running && !p.exited && !p.reaped {
-                    p.state = ProcessState::Ready;
+                if (p.state == ProcessState::Running || p.state == ProcessState::Exiting) && !p.exited && !p.reaped {
+                    if p.state == ProcessState::Running {
+                        p.state = ProcessState::Ready;
+                    }
                     s.ready.push_back(cur);
                 }
             }
@@ -1704,7 +1714,9 @@ fn schedule_internal(mut s: crate::sync::IrqGuard<'static, Scheduler>, hint_next
             Some(pid) => {
                 if prev_pid == Some(pid) {
                     if let Some(p) = s.table.get_mut(&pid) {
-                        p.state = ProcessState::Running;
+                        if p.state != ProcessState::Exiting {
+                            p.state = ProcessState::Running;
+                        }
                         p.on_cpu = Some(cpu_id);
                     }
                     arm_quantum();
@@ -1713,7 +1725,9 @@ fn schedule_internal(mut s: crate::sync::IrqGuard<'static, Scheduler>, hint_next
                 }
                 s.set_current_for_cpu(cpu_id, Some(pid));
                 if let Some(p) = s.table.get_mut(&pid) {
-                    p.state = ProcessState::Running;
+                    if p.state != ProcessState::Exiting {
+                        p.state = ProcessState::Running;
+                    }
                     p.on_cpu = Some(cpu_id);
                     p.check_stack_canary();
                     crate::gdt::set_tss_rsp0_for_cpu(cpu_id, p.kernel_stack_top());
@@ -1750,7 +1764,7 @@ fn schedule_internal(mut s: crate::sync::IrqGuard<'static, Scheduler>, hint_next
         }
     };
 
-    drop(s);
+    let should_enable_irqs = crate::sync::IrqGuard::unlock_keep_irqs_disabled(s);
 
     if cur_ctx.is_null() {
         switch_context_null_save(next_ctx);
@@ -1769,6 +1783,10 @@ fn schedule_internal(mut s: crate::sync::IrqGuard<'static, Scheduler>, hint_next
                 p.on_cpu = None;
             }
         }
+    }
+
+    if should_enable_irqs {
+        x86_64::instructions::interrupts::enable();
     }
 }
 
@@ -1790,15 +1808,15 @@ extern "C" fn switch_context_null_save(next: *const RegisterContext) {
             "mov r15, [rdi + 40]",
             "mov rdx, [rdi + 48]", // pre-load next RSP
             "mov rcx, [rdi + 56]", // pre-load next RIP
-            "mov rax, [rdi + 72]", // restore RFLAGS
-            "push rax",
-            "popfq",
+            "mov r8,  [rdi + 72]", // pre-load next RFLAGS
             "mov rax, [rdi + 64]", // pre-load next CR3
             "test rax, rax",
             "jz 1f",
             "mov cr3, rax",
             "1:",
             "mov rsp, rdx",
+            "push r8",
+            "popfq",
             "jmp rcx",
         )
 }
@@ -1829,7 +1847,10 @@ pub fn release_process_address_space(pid: u64) -> bool {
         crate::serial_println!("[MEMORY] PID {} address-space cleanup deferred: {}", pid, e);
         return false;
     }
-    if let Some(p) = SCHEDULER.lock().get_process_mut(pid) { p.user_cr3 = 0; }
+    if let Some(p) = SCHEDULER.lock().get_process_mut(pid) {
+        p.user_cr3 = 0;
+        p.ctx.cr3 = 0;
+    }
     true
 }
 
@@ -1858,7 +1879,6 @@ pub fn exit_current() -> ! {
         if let Some(pid) = s.current_for_cpu(cpu_id) {
             if let Some(p) = s.table.get_mut(&pid) {
                 p.state = ProcessState::Exiting;
-                p.on_cpu = None;
             }
             s.remove_sleep(pid);
         }
@@ -1881,6 +1901,7 @@ pub fn exit_current() -> ! {
         crate::cap::destroy_process_cspace(&mut caps);
     }
 
+    x86_64::instructions::interrupts::disable();
     let mut killed_pid = None;
     let next_ctx: *const RegisterContext = {
         let mut s = SCHEDULER.lock();
@@ -2329,9 +2350,10 @@ where
 
     let code = build_code();
     let code_base = crate::memory::USER_ADDR_BASE;
-    // Data slotu dahil 0x3000'lik bölge writable: servis [rbx] data slotuna
-    // yazar (spawn_raw_user'ın `false`'undan farklı — zorunlu).
-    crate::memory::map_user_region_in_cr3(cr3, code_base, 0x3000, true)?;
+    // Kod sayfaları (0..0x2000) salt-okunur + çalıştırılabilir, data slotu
+    // (+0x2000..+0x3000) yazılabilir + NX (tam W^X).
+    crate::memory::map_user_region_in_cr3(cr3, code_base, 0x2000, false)?;
+    crate::memory::map_user_region_in_cr3(cr3, code_base + 0x2000, 0x1000, true)?;
     crate::memory::write_user_region_in_cr3(cr3, code_base, &code, 0x1000);
     // Data slotu (code_base+0x2000) seed et: [+0x08] "SVC UP\r\n". Bump
     // allocator'ın verdiği fiziksel frame'ler sıfırlı değil; banner'ın
@@ -2489,7 +2511,8 @@ pub fn spawn_serial_service(name: &str) -> Result<u64, &'static str> {
 
     let code = serial_machine_code();
     let code_base = crate::memory::USER_ADDR_BASE;
-    crate::memory::map_user_region_in_cr3(cr3, code_base, 0x3000, true)?;
+    crate::memory::map_user_region_in_cr3(cr3, code_base, 0x2000, false)?;
+    crate::memory::map_user_region_in_cr3(cr3, code_base + 0x2000, 0x1000, true)?;
     crate::memory::write_user_region_in_cr3(cr3, code_base, &code, 0x1000);
     // Data slot (code_base+0x2000) seed: [+0x10] "[SERDRV] alive\r\n" (16 bayt).
     // Bump allocator'ın verdiği fiziksel frame'ler sıfırlı değil; deterministik
@@ -2862,7 +2885,8 @@ pub fn spawn_net_service(name: &str, kern_ep_id: u32, ep_writer: crate::cap::Cap
 
     let code = net_machine_code(bar0_start, bar0_end, dma_phys, kern_ep_id);
     let code_base = crate::memory::USER_ADDR_BASE;
-    crate::memory::map_user_region_in_cr3(cr3, code_base, 0x3000, true)?;
+    crate::memory::map_user_region_in_cr3(cr3, code_base, 0x2000, false)?;
+    crate::memory::map_user_region_in_cr3(cr3, code_base + 0x2000, 0x1000, true)?;
     crate::memory::write_user_region_in_cr3(cr3, code_base, &code, 0x1000);
 
     // Data slot seed: FAIL_MAP @ +0x10, FAIL_RX @ +0x30, FAIL_FRAME @ +0x50,
@@ -3060,7 +3084,8 @@ pub fn spawn_disk_service(name: &str) -> Result<u64, &'static str> {
 
     let code = disk_machine_code();
     let code_base = crate::memory::USER_ADDR_BASE;
-    crate::memory::map_user_region_in_cr3(cr3, code_base, 0x3000, true)?;
+    crate::memory::map_user_region_in_cr3(cr3, code_base, 0x2000, false)?;
+    crate::memory::map_user_region_in_cr3(cr3, code_base + 0x2000, 0x1000, true)?;
     crate::memory::write_user_region_in_cr3(cr3, code_base, &code, 0x1000);
 
     // Data slot seed: [+0x10] success message, [+0x40] failure message.
@@ -3140,7 +3165,8 @@ pub fn spawn_fs_service(name: &str) -> Result<u64, &'static str> {
     let cr3 = address_space.cr3();
     let code = fssvc_machine_code();
     let code_base = crate::memory::USER_ADDR_BASE;
-    crate::memory::map_user_region_in_cr3(cr3, code_base, 0x3000, true)?;
+    crate::memory::map_user_region_in_cr3(cr3, code_base, 0x2000, false)?;
+    crate::memory::map_user_region_in_cr3(cr3, code_base + 0x2000, 0x1000, true)?;
     crate::memory::write_user_region_in_cr3(cr3, code_base, &code, 0x1000);
 
     let data_phys = crate::memory::translate_page_in_cr3(cr3, code_base + 0x2000)
@@ -3197,7 +3223,8 @@ pub fn spawn_fault_service(name: &str) -> Result<u64, &'static str> {
 
     let code = fault_machine_code();
     let code_base = crate::memory::USER_ADDR_BASE;
-    crate::memory::map_user_region_in_cr3(cr3, code_base, 0x3000, true)?;
+    crate::memory::map_user_region_in_cr3(cr3, code_base, 0x2000, false)?;
+    crate::memory::map_user_region_in_cr3(cr3, code_base + 0x2000, 0x1000, true)?;
     crate::memory::write_user_region_in_cr3(cr3, code_base, &code, 0x1000);
 
     let stack_base = crate::memory::USER_STACK_TOP - 4096;
@@ -3469,7 +3496,8 @@ pub fn spawn_netsvc(
     let cr3 = address_space.cr3();
     let code = netsvc_machine_code(rx_ep_id, recycle_ep_id);
     let code_base = crate::memory::USER_ADDR_BASE;
-    crate::memory::map_user_region_in_cr3(cr3, code_base, 0x3000, true)?;
+    crate::memory::map_user_region_in_cr3(cr3, code_base, 0x2000, false)?;
+    crate::memory::map_user_region_in_cr3(cr3, code_base + 0x2000, 0x1000, true)?;
     crate::memory::write_user_region_in_cr3(cr3, code_base, &code, 0x1000);
 
     let data_phys = crate::memory::translate_page_in_cr3(cr3, code_base + 0x2000)
@@ -3539,7 +3567,8 @@ pub fn spawn_user_shell(name: &str) -> Result<u64, &'static str> {
     let cr3 = address_space.cr3();
     let code = shell_machine_code();
     let code_base = crate::memory::USER_ADDR_BASE;
-    crate::memory::map_user_region_in_cr3(cr3, code_base, 0x3000, true)?;
+    crate::memory::map_user_region_in_cr3(cr3, code_base, 0x2000, false)?;
+    crate::memory::map_user_region_in_cr3(cr3, code_base + 0x2000, 0x1000, true)?;
     crate::memory::write_user_region_in_cr3(cr3, code_base, &code, 0x1000);
 
     let data_phys = crate::memory::translate_page_in_cr3(cr3, code_base + 0x2000)
@@ -3605,7 +3634,8 @@ pub fn spawn_display_server(name: &str) -> Result<u64, &'static str> {
     let cr3 = address_space.cr3();
     let code = displaysvc_machine_code();
     let code_base = crate::memory::USER_ADDR_BASE;
-    crate::memory::map_user_region_in_cr3(cr3, code_base, 0x3000, true)?;
+    crate::memory::map_user_region_in_cr3(cr3, code_base, 0x2000, false)?;
+    crate::memory::map_user_region_in_cr3(cr3, code_base + 0x2000, 0x1000, true)?;
     crate::memory::write_user_region_in_cr3(cr3, code_base, &code, 0x1000);
 
     let data_phys = crate::memory::translate_page_in_cr3(cr3, code_base + 0x2000)
@@ -3671,7 +3701,8 @@ pub fn spawn_window_manager(name: &str) -> Result<u64, &'static str> {
     let cr3 = address_space.cr3();
     let code = wm_machine_code();
     let code_base = crate::memory::USER_ADDR_BASE;
-    crate::memory::map_user_region_in_cr3(cr3, code_base, 0x3000, true)?;
+    crate::memory::map_user_region_in_cr3(cr3, code_base, 0x2000, false)?;
+    crate::memory::map_user_region_in_cr3(cr3, code_base + 0x2000, 0x1000, true)?;
     crate::memory::write_user_region_in_cr3(cr3, code_base, &code, 0x1000);
 
     let data_phys = crate::memory::translate_page_in_cr3(cr3, code_base + 0x2000)
@@ -3765,7 +3796,8 @@ pub fn spawn_live_demo_app(name: &str) -> Result<u64, &'static str> {
     let cr3 = address_space.cr3();
     let code = live_demo_machine_code();
     let code_base = crate::memory::USER_ADDR_BASE;
-    crate::memory::map_user_region_in_cr3(cr3, code_base, 0x3000, true)?;
+    crate::memory::map_user_region_in_cr3(cr3, code_base, 0x2000, false)?;
+    crate::memory::map_user_region_in_cr3(cr3, code_base + 0x2000, 0x1000, true)?;
     crate::memory::write_user_region_in_cr3(cr3, code_base, &code, 0x1000);
 
     let stack_base = crate::memory::USER_STACK_TOP - 4096;

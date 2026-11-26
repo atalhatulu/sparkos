@@ -65,7 +65,6 @@ unsafe impl<T: Send, C: InterruptController> Send for GenericIrqMutex<T, C> {}
 
 pub struct GenericIrqGuard<'a, T, C: InterruptController = NativeInterrupts> {
     guard: ManuallyDrop<SpinMutexGuard<'a, T>>,
-    was_enabled: bool,
     start_tsc: u64,
     _not_send: PhantomData<*mut ()>,
     _ctrl: PhantomData<C>,
@@ -92,10 +91,9 @@ impl<T, C: InterruptController> GenericIrqMutex<T, C> {
         C::disable();
         let start_tsc = if was_enabled { crate::perf::rdtsc() } else { 0 };
         let guard = self.inner.lock();
-        crate::smp::inc_irq_locks();
+        crate::smp::inc_irq_locks_with_if(was_enabled);
         GenericIrqGuard {
             guard: ManuallyDrop::new(guard),
-            was_enabled,
             start_tsc,
             _not_send: PhantomData,
             _ctrl: PhantomData,
@@ -107,10 +105,9 @@ impl<T, C: InterruptController> GenericIrqMutex<T, C> {
         C::disable();
         let start_tsc = if was_enabled { crate::perf::rdtsc() } else { 0 };
         if let Some(guard) = self.inner.try_lock() {
-            crate::smp::inc_irq_locks();
+            crate::smp::inc_irq_locks_with_if(was_enabled);
             Some(GenericIrqGuard {
                 guard: ManuallyDrop::new(guard),
-                was_enabled,
                 start_tsc,
                 _not_send: PhantomData,
                 _ctrl: PhantomData,
@@ -145,18 +142,40 @@ impl<T, C: InterruptController> DerefMut for GenericIrqGuard<'_, T, C> {
 
 impl<T, C: InterruptController> Drop for GenericIrqGuard<'_, T, C> {
     fn drop(&mut self) {
-        crate::smp::dec_irq_locks();
+        let should_enable = crate::smp::dec_irq_locks_and_should_enable();
         // SAFETY: The inner spinlock guard is explicitly dropped before restoring
         // interrupt flags. This ensures any hardware IRQ will see the spinlock
         // fully unlocked when interrupts are re-enabled.
         unsafe {
             ManuallyDrop::drop(&mut self.guard);
         }
-        if self.was_enabled {
-            let elapsed = crate::perf::rdtsc().saturating_sub(self.start_tsc);
-            crate::perf::record_irq_off_cycles(elapsed);
+        if should_enable {
+            if self.start_tsc != 0 {
+                let elapsed = crate::perf::rdtsc().saturating_sub(self.start_tsc);
+                crate::perf::record_irq_off_cycles(elapsed);
+            }
             C::enable();
         }
+    }
+}
+
+impl<'a, T, C: InterruptController> GenericIrqGuard<'a, T, C> {
+    /// Releases the inner spinlock and decrements `irq_locks_held`, but keeps
+    /// hardware interrupts disabled (`IF=0`). Returns whether the caller must
+    /// re-enable interrupts later.
+    pub fn unlock_keep_irqs_disabled(mut guard: Self) -> bool {
+        let should_enable = crate::smp::dec_irq_locks_and_should_enable();
+        if should_enable && guard.start_tsc != 0 {
+            let elapsed = crate::perf::rdtsc().saturating_sub(guard.start_tsc);
+            crate::perf::record_irq_off_cycles(elapsed);
+        }
+        // SAFETY: Spinlock guard is dropped before forgetting the outer guard
+        // so the lock is released while keeping interrupts disabled.
+        unsafe {
+            ManuallyDrop::drop(&mut guard.guard);
+        }
+        core::mem::forget(guard);
+        should_enable
     }
 }
 

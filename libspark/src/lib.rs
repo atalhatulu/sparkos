@@ -4,10 +4,12 @@
 //! Provides userspace system call wrappers (int 0x80 ABI), standard data types,
 //! libspark_ui widget framework, and font helpers.
 
+#[cfg(feature = "alloc")]
 extern crate alloc;
 
 pub mod sysapi;
 pub mod font;
+#[cfg(feature = "alloc")]
 pub mod libspark_ui;
 pub mod lib_userspace;
 
@@ -26,15 +28,18 @@ pub use spark_abi::ipc::{CapMessage, TransferMode, SERVICE_DEVICE_FD};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorCode {
     Success = 0,
-    Invalid = 1,      // EINVAL
-    NotFound = 2,     // ENOENT
-    PermissionDenied = 3, // EPERM
-    BadFileDescriptor = 4, // EBADF
-    WouldBlock = 5,   // EAGAIN
-    OutOfMemory = 6,  // ENOMEM
-    AlreadyExists = 7,// EEXIST
-    ConnectionRefused = 8, // ECONNREFUSED
-    TimedOut = 9,     // ETIMEDOUT
+    Invalid = 1,          // EINVAL (-22)
+    NotFound = 2,         // ENOENT (-2)
+    PermissionDenied = 3, // EPERM (-1) / EACCES (-13)
+    BadFileDescriptor = 4,// EBADF (-9)
+    WouldBlock = 5,       // EAGAIN (-11)
+    OutOfMemory = 6,      // ENOMEM (-12)
+    AlreadyExists = 7,    // EEXIST (-17)
+    ConnectionRefused = 8,// ECONNREFUSED (-111)
+    TimedOut = 9,         // ETIMEDOUT (-110)
+    Fault = 10,           // EFAULT (-14)
+    NotSupported = 11,    // ENOSYS (-38)
+    QuotaExceeded = 12,   // EDQUOT/EQUOTA (-122)
     Unknown = 255,
 }
 
@@ -42,15 +47,18 @@ impl ErrorCode {
     pub fn from_i64(code: i64) -> Self {
         match code {
             0 => ErrorCode::Success,
-            -1 => ErrorCode::Invalid,
+            -1 | -13 => ErrorCode::PermissionDenied,
             -2 => ErrorCode::NotFound,
-            -3 => ErrorCode::PermissionDenied,
-            -4 => ErrorCode::BadFileDescriptor,
-            -5 => ErrorCode::WouldBlock,
-            -6 => ErrorCode::OutOfMemory,
-            -7 => ErrorCode::AlreadyExists,
-            -8 => ErrorCode::ConnectionRefused,
-            -9 => ErrorCode::TimedOut,
+            -9 => ErrorCode::BadFileDescriptor,
+            -11 => ErrorCode::WouldBlock,
+            -12 => ErrorCode::OutOfMemory,
+            -14 => ErrorCode::Fault,
+            -17 => ErrorCode::AlreadyExists,
+            -22 => ErrorCode::Invalid,
+            -38 => ErrorCode::NotSupported,
+            -110 => ErrorCode::TimedOut,
+            -111 => ErrorCode::ConnectionRefused,
+            -122 => ErrorCode::QuotaExceeded,
             _ => ErrorCode::Unknown,
         }
     }

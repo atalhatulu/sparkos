@@ -11,7 +11,8 @@ pub fn init() {
 
 
 
-static FIRST_EXEC_PIDS: spin::Mutex<alloc::vec::Vec<u64>> = spin::Mutex::new(alloc::vec::Vec::new());
+static FIRST_EXEC_PIDS: crate::sync::IrqMutex<alloc::vec::Vec<u64>> =
+    crate::sync::IrqMutex::new(alloc::vec::Vec::new());
 
 #[no_mangle]
 pub extern "C" fn syscall_dispatcher(
@@ -25,7 +26,7 @@ pub extern "C" fn syscall_dispatcher(
     let pid = crate::task::process::current_pid();
     if pid > 0 {
         let mut executed = FIRST_EXEC_PIDS.lock();
-        if !executed.contains(&pid) {
+        if executed.len() < 1024 && !executed.contains(&pid) {
             executed.push(pid);
             crate::serial_println!("[USER-EXEC] pid={} reached entrypoint", pid);
         }
@@ -79,7 +80,7 @@ pub extern "C" fn syscall_dispatcher(
             // Faz 3.6: SYS_FORK çekirdekten kaldırıldı (mikroçekirdekte fork yok,
             // spawn modeli esastır; POSIX uyumluluk servisi Faz 10'da MemObject ile taklit edecek).
             crate::serial_println!("[SYSCALL] SYS_FORK deprecated/removed -> ENOSYS");
-            spark_abi::errno::ENOSYS
+            spark_abi::errno::ENOSYS_RET
         }
         SYS_EXEC => {
             // exec(elf_ptr, len): build a fresh user process from ELF bytes.
@@ -224,9 +225,10 @@ pub extern "C" fn syscall_dispatcher(
         SYS_POLL_EVENT => {
             let pid = crate::task::process::current_pid();
             if let Some(ev) = crate::input::INPUT_QUEUES.lock().get_mut(&pid).and_then(|q| q.pop()) {
-                if let Ok(dst_slice) = crate::sec_mem::validate_user_ptr_mut(arg1, core::mem::size_of::<crate::input::InputEvent>()) {
+                let ev_size = core::mem::size_of::<crate::input::InputEvent>();
+                if let Ok(dst_slice) = crate::sec_mem::validate_user_ptr_mut(arg1, ev_size) {
                     unsafe {
-                        let ev_bytes = core::slice::from_raw_parts(&ev as *const _ as *const u8, 32);
+                        let ev_bytes = core::slice::from_raw_parts(&ev as *const _ as *const u8, ev_size);
                         dst_slice.copy_from_slice(ev_bytes);
                     }
                     1
