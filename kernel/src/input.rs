@@ -743,12 +743,16 @@ pub use spark_abi::input::{
     EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_MOUSE_MOVE, EVENT_MOUSE_DOWN, EVENT_MOUSE_UP, EVENT_MOUSE_SCROLL,
 };
 
-/// Ring-3 Girdi Servisi IPC Dağıtıcısı (Faz 5.2)
-pub fn dispatch_input_request(req: &InputRequest) -> InputResponse {
+/// Ring-3 Girdi Servisi IPC Dağıtıcısı (kimlik doğrulamalı)
+pub fn dispatch_input_request_for_caller(caller_pid: u64, req: &InputRequest) -> InputResponse {
+    if caller_pid != req.client_pid {
+        return InputResponse::err(spark_abi::errno::EPERM as u32);
+    }
+
     match req.opcode {
         INPUT_OP_POLL_EVENT => {
             let mut queues = INPUT_QUEUES.lock();
-            if let Some(queue) = queues.get_mut(&req.client_pid) {
+            if let Some(queue) = queues.get_mut(&caller_pid) {
                 if let Some(ev) = queue.pop() {
                     let abi_ev = AbiInputEvent {
                         kind: ev.event_type as u32,
@@ -759,7 +763,8 @@ pub fn dispatch_input_request(req: &InputRequest) -> InputResponse {
                         buttons: ev.mouse_button as u32,
                         timestamp_ms: ev.timestamp,
                     };
-                    return InputResponse::ok(abi_ev, queue.len() as u32);
+                    let pending = u32::try_from(queue.len()).unwrap_or(u32::MAX);
+                    return InputResponse::ok(abi_ev, pending);
                 }
             }
             InputResponse::empty_queue()
@@ -777,10 +782,18 @@ pub fn dispatch_input_request(req: &InputRequest) -> InputResponse {
                 timestamp: req.event.timestamp_ms,
                 _padding: [0; 8],
             };
-            deliver_event_to_pid(req.client_pid, kernel_ev);
+            deliver_event_to_pid(caller_pid, kernel_ev);
             InputResponse::ok(req.event, 0)
         }
         _ => InputResponse::err(spark_abi::errno::ENOSYS as u32),
     }
+}
+
+/// Ring-3 Girdi Servisi IPC Dağıtıcısı (Faz 5.2)
+///
+/// Eski çağırıcılar için ince sarmalayıcı; yeni IPC yolları
+/// `dispatch_input_request_for_caller` kullanmalıdır.
+pub fn dispatch_input_request(req: &InputRequest) -> InputResponse {
+    dispatch_input_request_for_caller(req.client_pid, req)
 }
 

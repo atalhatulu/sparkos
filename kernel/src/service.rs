@@ -255,28 +255,58 @@ impl ServiceManager {
         }
     }
 
-    /// IPC İstek Dağıtıcısı (Service Manager IPC Dispatcher)
-    pub fn dispatch_request(
+    /// IPC İstek Dağıtıcısı (kimlik doğrulamalı)
+    pub fn dispatch_request_for_caller(
         &mut self,
+        caller_pid: u64,
         req: &ServiceRequest,
         attached_cap: Option<CapHandle>,
     ) -> (ServiceResponse, Option<CapHandle>) {
+        if caller_pid != req.client_pid {
+            return (ServiceResponse::err(spark_abi::errno::EPERM as u32), None);
+        }
+
         match req.opcode {
             SVC_OP_REGISTER => {
                 let name = req.name_str();
-                if let Err(_e) = self.register(ServiceDefinition {
-                    name: String::from(name),
-                    path: String::from(name),
-                    dependencies: Vec::new(),
-                    restart_policy: RestartPolicy::Always,
-                    is_critical: false,
-                    max_retries: 5,
-                }) {
-                    // Zaten kayıtlı olabilir, endpoint güncelle
+                if name.is_empty() {
+                    return (ServiceResponse::err(spark_abi::errno::EINVAL as u32), None);
                 }
+                if let Some(existing) = self.services.iter().find(|s| s.def.name == name) {
+                    if existing.state == ServiceState::Running
+                        && existing.pid.is_some()
+                        && existing.pid != Some(caller_pid)
+                    {
+                        return (ServiceResponse::err(spark_abi::errno::EPERM as u32), None);
+                    }
+                } else if self
+                    .register(ServiceDefinition {
+                        name: String::from(name),
+                        path: String::from(name),
+                        dependencies: Vec::new(),
+                        restart_policy: RestartPolicy::Always,
+                        is_critical: false,
+                        max_retries: 5,
+                    })
+                    .is_err()
+                {
+                    return (ServiceResponse::err(spark_abi::errno::EINVAL as u32), None);
+                }
+
                 let ep_id = req.extra as u32;
-                let _ = self.set_service_ready(name, req.client_pid, ep_id, attached_cap);
-                (ServiceResponse::ok(ep_id, req.client_pid, 1, 0), None)
+                if self
+                    .set_service_ready(name, caller_pid, ep_id, attached_cap)
+                    .is_err()
+                {
+                    return (ServiceResponse::err(spark_abi::errno::EINVAL as u32), None);
+                }
+                let gen = self
+                    .services
+                    .iter()
+                    .find(|s| s.def.name == name)
+                    .map(|s| s.generation)
+                    .unwrap_or(1);
+                (ServiceResponse::ok(ep_id, caller_pid, gen, 0), None)
             }
             SVC_OP_LOOKUP => {
                 let name = req.name_str();
@@ -289,18 +319,32 @@ impl ServiceManager {
             SVC_OP_READY => {
                 let name = req.name_str();
                 let status = req.extra as u32;
-                if status == 0 {
-                    if let Some(s) = self.services.iter_mut().find(|s| s.def.name == name || s.pid == Some(req.client_pid)) {
+                if status != 0 {
+                    return (ServiceResponse::err(spark_abi::errno::EINVAL as u32), None);
+                }
+                match self.services.iter_mut().find(|s| s.def.name == name) {
+                    None => (ServiceResponse::err(spark_abi::errno::ENOENT as u32), None),
+                    Some(s) if s.pid != Some(caller_pid) => {
+                        (ServiceResponse::err(spark_abi::errno::EPERM as u32), None)
+                    }
+                    Some(s) => {
                         s.state = ServiceState::Running;
-                        return (ServiceResponse::ok(s.endpoint_id.unwrap_or(0), req.client_pid, s.generation, s.restart_count), None);
+                        (
+                            ServiceResponse::ok(
+                                s.endpoint_id.unwrap_or(0),
+                                caller_pid,
+                                s.generation,
+                                s.restart_count,
+                            ),
+                            None,
+                        )
                     }
                 }
-                (ServiceResponse::err(spark_abi::errno::EINVAL as u32), None)
             }
             SVC_OP_HEARTBEAT => {
                 let tick = crate::interrupts::get_tick();
-                if self.record_heartbeat(req.client_pid, tick) {
-                    (ServiceResponse::ok(0, req.client_pid, 0, 0), None)
+                if self.record_heartbeat(caller_pid, tick) {
+                    (ServiceResponse::ok(0, caller_pid, 0, 0), None)
                 } else {
                     (ServiceResponse::err(spark_abi::errno::ESRCH as u32), None)
                 }
@@ -315,5 +359,17 @@ impl ServiceManager {
             }
             _ => (ServiceResponse::err(spark_abi::errno::ENOSYS as u32), None),
         }
+    }
+
+    /// IPC İstek Dağıtıcısı (Service Manager IPC Dispatcher)
+    ///
+    /// Eski çağırıcılar için ince sarmalayıcı; yeni IPC yolları
+    /// `dispatch_request_for_caller` kullanmalıdır.
+    pub fn dispatch_request(
+        &mut self,
+        req: &ServiceRequest,
+        attached_cap: Option<CapHandle>,
+    ) -> (ServiceResponse, Option<CapHandle>) {
+        self.dispatch_request_for_caller(req.client_pid, req, attached_cap)
     }
 }
