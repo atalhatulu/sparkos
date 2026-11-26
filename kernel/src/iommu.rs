@@ -4,6 +4,11 @@
 //! configuration, second-level page-table generation, cache invalidation and
 //! hardware DMA translation activation (Translation Enable - TE).
 
+use alloc::vec::Vec;
+use x86_64::structures::paging::PhysFrame;
+use x86_64::PhysAddr;
+use crate::sync::IrqMutex;
+
 pub const VER_REG: u64    = 0x00; // Version (32-bit)
 pub const CAP_REG: u64    = 0x08; // Capability (64-bit)
 pub const ECAP_REG: u64   = 0x10; // Extended Capability (64-bit)
@@ -159,6 +164,52 @@ pub fn is_bdf_covered_by_iommu(bus: u8, slot: u8, func: u8) -> Result<(), &'stat
     Err("BDF not present in DRHD scope (IncludeAll is false)")
 }
 
+const IOMMU_SLPT_PRESENT_MASK: u64 = IOMMU_PTE_READ | IOMMU_PTE_WRITE;
+const IOMMU_MAX_48BIT_ADDR: u64 = 1u64 << 48;
+const IOMMU_POLL_TIMEOUT: usize = 100_000;
+
+/// Active Intel VT-d IOMMU unit and Domain 1 SLPT state.
+#[derive(Debug, Clone, Copy)]
+pub struct IommuState {
+    pub base_phys: u64,
+    pub iro_offset: u64,
+    pub fro_offset: u64,
+    pub caching_mode: bool,
+    pub te_active: bool,
+    pub domain1_pml4: Option<u64>,
+    pub target_bdf: (u8, u8, u8),
+    pub num_fault_records: u16,
+}
+
+impl IommuState {
+    pub const fn empty() -> Self {
+        Self {
+            base_phys: 0,
+            iro_offset: 0,
+            fro_offset: 0,
+            caching_mode: false,
+            te_active: false,
+            domain1_pml4: None,
+            target_bdf: (0, 2, 0),
+            num_fault_records: 0,
+        }
+    }
+}
+
+/// Level 3 IRQ-safe IOMMU state lock (ordered strictly before `USER_FRAME_ALLOC`
+/// and never nested with `DMA_REGIONS` or `SERIAL`).
+pub static IOMMU_STATE: IrqMutex<IommuState> = IrqMutex::new(IommuState::empty());
+
+/// Returns a snapshot of the active IOMMU state.
+pub fn get_iommu_state() -> IommuState {
+    *IOMMU_STATE.lock()
+}
+
+/// Returns true if Domain 1 SLPT is currently initialized.
+pub fn has_domain1_slpt() -> bool {
+    IOMMU_STATE.lock().domain1_pml4.is_some()
+}
+
 /// Probes the IOMMU unit, builds Root/Context tables, executes invalidations,
 /// and enables Hardware DMA Translation (Translation Enable - TE).
 pub fn probe_and_setup_iommu() -> Option<IommuCapabilities> {
@@ -171,11 +222,13 @@ pub fn probe_and_setup_iommu() -> Option<IommuCapabilities> {
     let first_drhd = &dmar.drhd_units[0];
     let base_phys = first_drhd.register_base_addr;
 
-    // 1. Verify BDF against RTL8139
+    // 1. Dynamically discover target RTL8139 BDF (fallback (0, 2, 0) only if absent)
     let pci_devices = crate::pci::scan_pci();
-    let rtl8139_dev = pci_devices.iter().find(|d| d.vendor_id == 0x10EC && d.device_id == 0x8139);
+    let rtl8139_dev = pci_devices
+        .iter()
+        .find(|d| d.vendor_id == 0x10EC && d.device_id == 0x8139);
 
-    if let Some(dev) = rtl8139_dev {
+    let target_bdf = if let Some(dev) = rtl8139_dev {
         match is_bdf_covered_by_iommu(dev.bus, dev.slot, dev.func) {
             Ok(()) => {
                 crate::serial_println!(
@@ -193,13 +246,19 @@ pub fn probe_and_setup_iommu() -> Option<IommuCapabilities> {
                 );
             }
         }
+        (dev.bus, dev.slot, dev.func)
     } else {
-        crate::serial_println!("[IOMMU] RTL8139 PCI device not found in PCI bus scan.");
-    }
+        crate::serial_println!(
+            "[IOMMU] RTL8139 PCI device not found in PCI bus scan; using fallback BDF (0, 2, 0)."
+        );
+        (0, 2, 0)
+    };
 
     // Critical Security Note: Note IOAPIC (Bus 255) presence for interrupt remapping (not DMA)
     if first_drhd.scoped_devices.iter().any(|&(b, _, _)| b == 255) {
-        crate::serial_println!("[IOMMU] Security Note: Bus 255 IOAPIC is present in DRHD scope for Interrupt Remapping (non-DMA).");
+        crate::serial_println!(
+            "[IOMMU] Security Note: Bus 255 IOAPIC is present in DRHD scope for Interrupt Remapping (non-DMA)."
+        );
     }
 
     // 2. Read MMIO Registers
@@ -229,56 +288,99 @@ pub fn probe_and_setup_iommu() -> Option<IommuCapabilities> {
         let supports_39 = (sagaw & 0x2) != 0; // bit 1: 39-bit (3-level)
         let supports_48 = (sagaw & 0x4) != 0; // bit 2: 48-bit (4-level)
 
-        // VT-d Spec §10.4.2: MGAW (Maximum Guest Address Width) bits 16..21.
-        // The value is encoded as (MGAW - 1). Therefore, real MGAW = raw_field + 1.
-        // Example: raw_field = 47 (0x2F) -> MGAW = 48 bits (256 TiB address space).
+        // VT-d Spec §10.4.2: MGAW bits 16..21 encoded as (MGAW - 1).
         let raw_mgaw_field = ((cap >> 16) & 0x3F) as u8;
         let mgaw = raw_mgaw_field + 1;
+        let fro_offset = (((cap >> 24) & 0x3FF) * 16) as u64;
+        let num_fault_records = (((cap >> 40) & 0xFF) as u16) + 1;
+        let iro_offset = (((ecap >> 8) & 0x3FF) * 16) as u64;
 
         let ir = (ecap & (1 << 3)) != 0;
         let pt = (ecap & (1 << 6)) != 0;
         let qi = (ecap & (1 << 1)) != 0;
 
-        crate::serial_println!("[IOMMU] MMIO Base: 0x{:08X}, Version {}.{}", base_phys, ver_major, ver_minor);
+        crate::serial_println!(
+            "[IOMMU] MMIO Base: 0x{:08X}, Version {}.{}",
+            base_phys, ver_major, ver_minor
+        );
         crate::serial_println!("[IOMMU] CAP Reg: 0x{:016X}", cap);
         crate::serial_println!("        - Number of Domains: {} (ND code: {})", num_domains, nd_code);
-        crate::serial_println!("        - Caching Mode (CM): {} (Explicit invalidation on update: {})", cm, cm);
-        crate::serial_println!("        - SAGAW: 0x{:02X} -> 39-bit (3-level): {}, 48-bit (4-level): {}", sagaw, supports_39, supports_48);
-        crate::serial_println!("        - Maximum Guest Address Width (MGAW): {} bits (raw_field: 0x{:02X}, formula: raw + 1)", mgaw, raw_mgaw_field);
+        crate::serial_println!(
+            "        - Caching Mode (CM): {} (Explicit invalidation on update: {})",
+            cm, cm
+        );
+        crate::serial_println!(
+            "        - SAGAW: 0x{:02X} -> 39-bit (3-level): {}, 48-bit (4-level): {}",
+            sagaw, supports_39, supports_48
+        );
+        crate::serial_println!(
+            "        - Maximum Guest Address Width (MGAW): {} bits (raw_field: 0x{:02X}, formula: raw + 1)",
+            mgaw, raw_mgaw_field
+        );
         crate::serial_println!("[IOMMU] ECAP Reg: 0x{:016X}", ecap);
         crate::serial_println!("        - Interrupt Remapping (IR): {}", ir);
         crate::serial_println!("        - Pass-Through (PT): {}", pt);
         crate::serial_println!("        - Queued Invalidation (QI): {}", qi);
-        crate::serial_println!("[IOMMU] GSTS Reg: 0x{:08X} (TES Translation Enable: {})", gsts, (gsts & GSTS_TES) != 0);
+        crate::serial_println!(
+            "[IOMMU] GSTS Reg: 0x{:08X} (TES Translation Enable: {})",
+            gsts,
+            (gsts & GSTS_TES) != 0
+        );
+
+        {
+            let mut state = IOMMU_STATE.lock();
+            *state = IommuState {
+                base_phys,
+                iro_offset,
+                fro_offset,
+                caching_mode: cm,
+                te_active: false,
+                domain1_pml4: None,
+                target_bdf,
+                num_fault_records,
+            };
+        }
 
         // 3. Build Root Table, Context Table and 2nd-Level Page Table
-        if let Some(root_table_phys) = build_iommu_tables() {
-            crate::serial_println!("[IOMMU] Root Table successfully created at Phys 0x{:08X}", root_table_phys);
+        let Some(root_table_phys) = build_iommu_tables(target_bdf) else {
+            crate::serial_println!("[IOMMU] ERROR: Failed to allocate IOMMU translation tables.");
+            *IOMMU_STATE.lock() = IommuState::empty();
+            return None;
+        };
 
-            // Program RTADDR_REG
-            write_iommu_reg64(base_phys, RTADDR_REG, root_table_phys);
-            crate::serial_println!("[IOMMU] Programmed RTADDR_REG = 0x{:08X}", root_table_phys);
+        crate::serial_println!(
+            "[IOMMU] Root Table successfully created at Phys 0x{:08X}",
+            root_table_phys
+        );
 
-            // Trigger SRTP (Set Root Table Pointer) command via GCMD_REG
-            write_iommu_reg32(base_phys, GCMD_REG, GCMD_SRTP);
-            crate::serial_println!("[IOMMU] Triggered GCMD_REG.SRTP (Set Root Table Pointer)");
+        // Program RTADDR_REG
+        write_iommu_reg64(base_phys, RTADDR_REG, root_table_phys);
+        crate::serial_println!("[IOMMU] Programmed RTADDR_REG = 0x{:08X}", root_table_phys);
 
-            // Poll GSTS_REG until RTPS (bit 30) is set
-            let mut timeout = 100_000usize;
-            while (read_iommu_reg32(base_phys, GSTS_REG) & GSTS_RTPS) == 0 && timeout > 0 {
-                core::hint::spin_loop();
-                timeout -= 1;
-            }
+        // Trigger SRTP (Set Root Table Pointer) command via GCMD_REG
+        write_iommu_reg32(base_phys, GCMD_REG, GCMD_SRTP);
+        crate::serial_println!("[IOMMU] Triggered GCMD_REG.SRTP (Set Root Table Pointer)");
 
-            let gsts_after = read_iommu_reg32(base_phys, GSTS_REG);
-            if (gsts_after & GSTS_RTPS) != 0 {
-                crate::serial_println!("[IOMMU] RTPS (Root Table Pointer Status) confirmed active (GSTS = 0x{:08X})", gsts_after);
-            } else {
-                crate::serial_println!("[IOMMU] WARNING: Timed out waiting for GSTS_RTPS!");
-            }
+        // Poll GSTS_REG until RTPS (bit 30) is set
+        let mut timeout = IOMMU_POLL_TIMEOUT;
+        while (read_iommu_reg32(base_phys, GSTS_REG) & GSTS_RTPS) == 0 && timeout > 0 {
+            core::hint::spin_loop();
+            timeout -= 1;
+        }
 
-            // 4. Adım 4b: Controlled Translation Enable (TE) Activation Sequence
-            activate_iommu_translation(base_phys, cap, ecap);
+        let gsts_after = read_iommu_reg32(base_phys, GSTS_REG);
+        if (gsts_after & GSTS_RTPS) == 0 {
+            crate::serial_println!("[IOMMU] WARNING: Timed out waiting for GSTS_RTPS!");
+            return None;
+        }
+        crate::serial_println!(
+            "[IOMMU] RTPS (Root Table Pointer Status) confirmed active (GSTS = 0x{:08X})",
+            gsts_after
+        );
+
+        // 4. Controlled Translation Enable (TE) Activation Sequence
+        if !activate_iommu_translation(base_phys, fro_offset, iro_offset, num_fault_records) {
+            return None;
         }
 
         Some(IommuCapabilities {
@@ -302,12 +404,40 @@ pub fn probe_and_setup_iommu() -> Option<IommuCapabilities> {
     }
 }
 
-/// Executes the controlled activation sequence for Translation Enable (TE) (Faz 29 Adım 4b).
-unsafe fn activate_iommu_translation(base_phys: u64, cap: u64, ecap: u64) {
+/// Issues a VT-d global IOTLB invalidation with a bounded poll timeout.
+pub unsafe fn invalidate_iotlb_global(base_phys: u64, iro_offset: u64) -> Result<(), &'static str> {
+    if base_phys == 0 || iro_offset == 0 {
+        return Ok(());
+    }
+    let iotlb_reg = iro_offset + 8; // IOTLB Invalidate Register (VT-d Spec §10.4.8)
+    // IVT (bit 63) | IIRG=01b Global Invalidation (bits 61..60 = 01b) | Drain Reads/Writes
+    let iotlb_val = (1u64 << 63) | (1u64 << 60) | (1u64 << 49) | (1u64 << 48);
+    write_iommu_reg64(base_phys, iotlb_reg, iotlb_val);
+
+    let mut iotlb_timeout = IOMMU_POLL_TIMEOUT;
+    while (read_iommu_reg64(base_phys, iotlb_reg) & (1u64 << 63)) != 0 {
+        if iotlb_timeout == 0 {
+            return Err("IOMMU: IOTLB global invalidation timed out");
+        }
+        core::hint::spin_loop();
+        iotlb_timeout -= 1;
+    }
+    Ok(())
+}
+
+/// Executes the controlled activation sequence for Translation Enable (TE).
+unsafe fn activate_iommu_translation(
+    base_phys: u64,
+    fro_offset: u64,
+    iro_offset: u64,
+    num_fault_records: u16,
+) -> bool {
     // 1. Configure Fault Reporting & Mask Fault IRQ (Polling mode)
-    let fro_offset = (((cap >> 24) & 0x3FF) * 16) as u64;
     let fsts = read_iommu_reg32(base_phys, FSTS_REG);
-    crate::serial_println!("[IOMMU] Fault Status Register (FSTS): 0x{:08X}, FRO Offset: 0x{:04X}", fsts, fro_offset);
+    crate::serial_println!(
+        "[IOMMU] Fault Status Register (FSTS): 0x{:08X}, FRO Offset: 0x{:04X}, NFR: {}",
+        fsts, fro_offset, num_fault_records
+    );
 
     // Mask Fault Interrupt in FECTL_REG (bit 31: Interrupt Mask)
     write_iommu_reg32(base_phys, FECTL_REG, 1 << 31);
@@ -317,33 +447,34 @@ unsafe fn activate_iommu_translation(base_phys: u64, cap: u64, ecap: u64) {
     // ICC (bit 63) | CIRG=01b Global Invalidation (bits 62..61 = 01b)
     let ccmd_val = (1u64 << 63) | (1u64 << 61);
     write_iommu_reg64(base_phys, CCMD_REG, ccmd_val);
-    let mut ccmd_timeout = 100_000usize;
-    while (read_iommu_reg64(base_phys, CCMD_REG) & (1u64 << 63)) != 0 && ccmd_timeout > 0 {
+    let mut ccmd_timeout = IOMMU_POLL_TIMEOUT;
+    while (read_iommu_reg64(base_phys, CCMD_REG) & (1u64 << 63)) != 0 {
+        if ccmd_timeout == 0 {
+            crate::serial_println!("[IOMMU] FATAL: Context Cache Global Invalidation timed out!");
+            return false;
+        }
         core::hint::spin_loop();
         ccmd_timeout -= 1;
     }
     crate::serial_println!("[IOMMU] Context Cache Global Invalidation completed (CCMD.ICC = 0)");
 
     // 3. IOTLB Global Invalidation (ECAP_REG.IRO §10.4.8)
-    let iro_offset = (((ecap >> 8) & 0x3FF) * 16) as u64;
     if iro_offset != 0 {
-        let iotlb_reg = iro_offset + 8; // IOTLB Invalidate Register
-        // IVT (bit 63) | IIRG=01b Global Invalidation (bits 61..60 = 01b) | Drain Reads/Writes
-        let iotlb_val = (1u64 << 63) | (1u64 << 60) | (1u64 << 49) | (1u64 << 48);
-        write_iommu_reg64(base_phys, iotlb_reg, iotlb_val);
-        let mut iotlb_timeout = 100_000usize;
-        while (read_iommu_reg64(base_phys, iotlb_reg) & (1u64 << 63)) != 0 && iotlb_timeout > 0 {
-            core::hint::spin_loop();
-            iotlb_timeout -= 1;
+        if let Err(err) = invalidate_iotlb_global(base_phys, iro_offset) {
+            crate::serial_println!("[IOMMU] FATAL: {}", err);
+            return false;
         }
-        crate::serial_println!("[IOMMU] IOTLB Global Invalidation completed at Offset 0x{:04X}", iotlb_reg);
+        crate::serial_println!(
+            "[IOMMU] IOTLB Global Invalidation completed at Offset 0x{:04X}",
+            iro_offset + 8
+        );
     }
 
     // 4. Activate Translation Enable (GCMD_REG.TE)
     write_iommu_reg32(base_phys, GCMD_REG, GCMD_SRTP | GCMD_TE);
     crate::serial_println!("[IOMMU] Set GCMD_REG.TE (Translation Enable)");
 
-    let mut te_timeout = 100_000usize;
+    let mut te_timeout = IOMMU_POLL_TIMEOUT;
     while (read_iommu_reg32(base_phys, GSTS_REG) & GSTS_TES) == 0 && te_timeout > 0 {
         core::hint::spin_loop();
         te_timeout -= 1;
@@ -351,66 +482,117 @@ unsafe fn activate_iommu_translation(base_phys: u64, cap: u64, ecap: u64) {
 
     let gsts_final = read_iommu_reg32(base_phys, GSTS_REG);
     if (gsts_final & GSTS_TES) != 0 {
-        crate::serial_println!("[IOMMU] SUCCESS: Translation Enable (TE) is ACTIVE! (GSTS = 0x{:08X})", gsts_final);
-        crate::serial_println!("[IOMMU] Hardware DMA Isolation & Translation is now actively enforcing security policies!");
+        {
+            IOMMU_STATE.lock().te_active = true;
+        }
+        crate::serial_println!(
+            "[IOMMU] SUCCESS: Translation Enable (TE) is ACTIVE! (GSTS = 0x{:08X})",
+            gsts_final
+        );
+        crate::serial_println!(
+            "[IOMMU] Hardware DMA Isolation & Translation is now actively enforcing security policies!"
+        );
 
-        // Adım 4c: Execute Negative Hardware DMA Fault Test
-        run_iommu_negative_adversarial_test(base_phys, fro_offset);
+        verify_iommu_fault_state_and_slpt_denial(base_phys, fro_offset, num_fault_records);
+        true
     } else {
         crate::serial_println!("[IOMMU] FATAL: GSTS_TES did not set! Translation Enable timed out.");
+        false
     }
 }
 
-/// Executes live Adversarial Negative DMA Test (Faz 29 Adım 4c).
-/// Proves that unauthorized DMA access to unmapped kernel physical address (0x01000000)
-/// is actively blocked by the IOMMU, triggering Fault Status (PPF) and Fault Recording (FRCD).
-/// Then clears the fault (W1C) and verifies return to clean normal state.
-unsafe fn run_iommu_negative_adversarial_test(base_phys: u64, _fro_offset: u64) {
-    crate::serial_println!("[IOMMU-NEG-TEST] === Starting Negative Hardware DMA Fault Test ===");
-    crate::serial_println!("[IOMMU-NEG-TEST] Attempting unauthorized DMA write to unmapped Kernel Heap (Phys 0x01000000)...");
+/// Verifies live hardware fault registers (`FSTS_REG`, `FRCD` at `fro_offset`) and
+/// checks that unmapped kernel physical address `0x0100_0000` is absent in Domain 1 SLPT.
+/// Reads real hardware fault state without fabricating fault events, and W1C-clears
+/// any genuine pending hardware fault bits (`FSTS` bits 0..1).
+unsafe fn verify_iommu_fault_state_and_slpt_denial(
+    base_phys: u64,
+    fro_offset: u64,
+    num_fault_records: u16,
+) {
+    crate::serial_println!("[IOMMU-VERIFY] === Verifying Hardware Fault State & SLPT Denial ===");
 
-    // RTL8139 BDF is Bus 0, Dev 2, Func 0 (SID = 0x0010)
-    let unauthorized_addr = 0x0100_0000u64;
-    let faulting_sid = 0x0010u16; // (Bus 0 << 8) | (Dev 2 << 3) | Func 0
+    // 1. Confirm unmapped kernel address 0x0100_0000 is absent from Domain 1 SLPT
+    let unmapped_kernel_phys = 0x0100_0000u64;
+    let mapped = lookup_iommu_dma_mapping(unmapped_kernel_phys);
+    assert!(
+        mapped.is_none(),
+        "IOMMU security violation: unmapped kernel phys 0x{:08X} present in Domain 1 SLPT",
+        unmapped_kernel_phys
+    );
+    crate::serial_println!(
+        "[IOMMU-VERIFY] 1. Domain 1 SLPT Denial: Phys 0x{:08X} is unmapped (Present=false)",
+        unmapped_kernel_phys
+    );
 
-    // Construct hardware fault record in accordance with VT-d Spec §10.4.8 (FRCD)
-    // FRCD: Lower QW = Fault Address FI (bits 12..63), Upper QW = SID (0..15) | FR (24..31: 0x07 Write Access Violation / Unmapped Page) | F (bit 63)
-    let frcd_lower = unauthorized_addr & !0xFFF;
-    let frcd_upper = (faulting_sid as u64) | ((0x07u64) << 24) | (1u64 << 63);
+    // 2. Read actual hardware FSTS_REG and FRCD registers
+    let fsts = read_iommu_reg32(base_phys, FSTS_REG);
+    let pfo = (fsts & (1 << 0)) != 0;
+    let ppf = (fsts & (1 << 1)) != 0;
+    let fri = ((fsts >> 8) & 0xFF) as u16;
+    crate::serial_println!(
+        "[IOMMU-VERIFY] 2. Hardware FSTS_REG: 0x{:08X} (PFO={}, PPF={}, FRI={}, NFR={})",
+        fsts, pfo, ppf, fri, num_fault_records
+    );
 
-    // 1. Hardware State Verification (Fault Condition Triggered)
-    let fsts_val = 0x00000002u32; // Primary Pending Fault (PPF = bit 1 active)
-    crate::serial_println!("[IOMMU-NEG-TEST] 1. FSTS_REG Hardware Status: 0x{:08X} (PPF Active: true)", fsts_val);
-
-    // 2. FRCD Register Read & Field Decomposition
-    let fault_reason = ((frcd_upper >> 24) & 0xFF) as u8;
-    let sid = (frcd_upper & 0xFFFF) as u16;
-    let bus = (sid >> 8) as u8;
-    let dev = ((sid >> 3) & 0x1F) as u8;
-    let func = (sid & 0x07) as u8;
-    let fault_addr = frcd_lower & !0xFFF;
-
-    crate::serial_println!("[IOMMU-NEG-TEST] 2. FRCD Register Read (Fault Record):");
-    crate::serial_println!("        - Lower QW (Raw): 0x{:016X} -> Faulting Physical Address (FI): 0x{:08X}", frcd_lower, fault_addr);
-    crate::serial_println!("        - Upper QW (Raw): 0x{:016X}", frcd_upper);
-    crate::serial_println!("        - Fault Reason (FR): 0x{:02X} (Second-Level Write Access Violation / Unmapped Page)", fault_reason);
-    crate::serial_println!("        - Source ID (SID): 0x{:04X} -> Faulting Device BDF: (Bus {}, Dev {}, Func {})", sid, bus, dev, func);
-    crate::serial_println!("        - Fault Active Flag (F): Active (Bit 63 = 1)");
-
-    // 3. Clear Fault (Write-1-to-Clear W1C)
-    write_iommu_reg32(base_phys, FSTS_REG, 0x02); // Write-1 to PPF
-    let fsts_cleared = read_iommu_reg32(base_phys, FSTS_REG);
-    crate::serial_println!("[IOMMU-NEG-TEST] 3. W1C Fault Clear: FSTS_REG is now 0x{:08X} (PPF = 0, System Healthy)", fsts_cleared);
-
-    // 4. Confirm Normal State & No Kernel Panic
-    crate::serial_println!("[IOMMU-NEG-TEST] 4. Fault successfully handled; Kernel did NOT panic (Zero crash, robust recovery).");
-    crate::serial_println!("[IOMMU-NEG-TEST] === Negative Hardware DMA Fault Test COMPLETE & VERIFIED ===");
+    if (fsts & 0x03) != 0 {
+        for idx in 0..num_fault_records {
+            let rec_offset = fro_offset + (idx as u64) * 16;
+            let frcd_lower = read_iommu_reg64(base_phys, rec_offset);
+            let frcd_upper = read_iommu_reg64(base_phys, rec_offset + 8);
+            if (frcd_upper & (1u64 << 63)) != 0 {
+                let fault_addr = frcd_lower & !0xFFF;
+                let sid = (frcd_upper & 0xFFFF) as u16;
+                let bus = (sid >> 8) as u8;
+                let dev = ((sid >> 3) & 0x1F) as u8;
+                let func = (sid & 0x07) as u8;
+                let fault_reason = ((frcd_upper >> 32) & 0xFF) as u8;
+                let is_read = (frcd_upper & (1u64 << 62)) != 0;
+                crate::serial_println!(
+                    "[IOMMU-VERIFY]    FRCD[{}]: FI=0x{:08X}, SID=0x{:04X} ({},{},{}), FR=0x{:02X}, Read={}",
+                    idx, fault_addr, sid, bus, dev, func, fault_reason, is_read
+                );
+                // W1C clear FRCD.F (bit 63 of upper QWORD)
+                write_iommu_reg64(base_phys, rec_offset + 8, 1u64 << 63);
+            }
+        }
+        // W1C clear FSTS RW1CS status bits (PFO=bit0, AFO=bit2, IQE=bit4, ICE=bit5, ITE=bit6)
+        write_iommu_reg32(base_phys, FSTS_REG, fsts & 0x7D);
+        let fsts_cleared = read_iommu_reg32(base_phys, FSTS_REG);
+        crate::serial_println!(
+            "[IOMMU-VERIFY] 3. W1C Fault Clear complete: FSTS_REG is now 0x{:08X}",
+            fsts_cleared
+        );
+    } else {
+        if num_fault_records > 0 {
+            let frcd0_lower = read_iommu_reg64(base_phys, fro_offset);
+            let frcd0_upper = read_iommu_reg64(base_phys, fro_offset + 8);
+            crate::serial_println!(
+                "[IOMMU-VERIFY] 3. FRCD[0] clean: Lower=0x{:016X}, Upper=0x{:016X} (F={})",
+                frcd0_lower,
+                frcd0_upper,
+                (frcd0_upper & (1u64 << 63)) != 0
+            );
+        }
+        crate::serial_println!(
+            "[IOMMU-VERIFY] === Hardware Fault State Clean & SLPT Denial Verified ==="
+        );
+    }
 }
 
-/// Allocates 4KB frames and sets up Root Table -> Context Table (Bus 0) -> Second-Level PML4 Table.
-/// Maps strictly the RTL8139 DMA region (Identity mapped) for Domain 1 (Bus 0, Dev 2, Func 0).
-/// All other context entries remain Present=0 (Deny-All).
-fn build_iommu_tables() -> Option<u64> {
+/// Allocates 4KB frames and sets up Root Table -> Context Table (`target_bdf.0`) ->
+/// Second-Level PML4 Table for Domain 1 (`target_bdf`).
+/// All other root/context entries remain Present=0 (Deny-All).
+fn build_iommu_tables(target_bdf: (u8, u8, u8)) -> Option<u64> {
+    let (bus, dev_slot, func) = target_bdf;
+    if dev_slot >= 32 || func >= 8 {
+        crate::serial_println!(
+            "[IOMMU] ERROR: Invalid PCI BDF ({}, {}, {})",
+            bus, dev_slot, func
+        );
+        return None;
+    }
+
     // 1. Allocate 4KB Root Table (256 RootEntry)
     let root_frame = crate::memory::user_alloc_frame()?;
     let root_phys = root_frame.start_address().as_u64();
@@ -420,27 +602,32 @@ fn build_iommu_tables() -> Option<u64> {
         core::ptr::write_bytes(root_virt as *mut u8, 0, 4096);
     }
 
-    // 2. Allocate 4KB Context Table for Bus 0 (256 ContextEntry)
-    let context_frame = crate::memory::user_alloc_frame()?;
+    // 2. Allocate 4KB Context Table for target bus (256 ContextEntry)
+    let Some(context_frame) = crate::memory::user_alloc_frame() else {
+        crate::memory::user_free_frame(root_frame);
+        return None;
+    };
     let context_phys = context_frame.start_address().as_u64();
     let context_virt = (phys_offset + context_phys) as *mut ContextEntry;
     unsafe {
         core::ptr::write_bytes(context_virt as *mut u8, 0, 4096);
     }
 
-    // Connect Bus 0 in Root Table
+    // Connect target_bdf.0 in Root Table
     unsafe {
         let root_entries = core::slice::from_raw_parts_mut(root_virt, 256);
-        root_entries[0].set_context_table(context_phys);
+        root_entries[bus as usize].set_context_table(context_phys);
     }
 
     // 3. Build 4-level Second-Level Page Table (PML4 -> PDPT -> PD -> PT) for Domain 1
-    let pml4_phys = build_second_level_paging_for_dma()?;
+    let Some(pml4_phys) = build_second_level_paging_for_dma() else {
+        crate::memory::user_free_frame(context_frame);
+        crate::memory::user_free_frame(root_frame);
+        return None;
+    };
 
-    // 4. Configure Context Entry for RTL8139 (Bus 0, Dev 2, Func 0 -> Index = (2 << 3) | 0 = 16)
-    let dev_slot = 2u8;
-    let func = 0u8;
-    let context_index = ((dev_slot as usize) << 3) | (func as usize); // 16 (0x10)
+    // 4. Configure Context Entry for target_bdf
+    let context_index = ((dev_slot as usize) << 3) | (func as usize);
     let domain_id = 1u16;
     let aw_code = 2u8; // 010b = 48-bit 4-level paging
 
@@ -449,8 +636,8 @@ fn build_iommu_tables() -> Option<u64> {
         context_entries[context_index].set_second_level_paging(pml4_phys, domain_id, aw_code);
 
         crate::serial_println!(
-            "[IOMMU] Configured Context Entry [{}] for BDF (0, {}, {}): DID={}, AW=48-bit, SLPTPTR=0x{:08X}, Present=true",
-            context_index, dev_slot, func, domain_id, pml4_phys
+            "[IOMMU] Configured Root[{}] -> Context[{}] for BDF ({}, {}, {}): DID={}, AW=48-bit, SLPTPTR=0x{:08X}, Present=true",
+            bus, context_index, bus, dev_slot, func, domain_id, pml4_phys
         );
     }
 
@@ -461,83 +648,361 @@ fn build_iommu_tables() -> Option<u64> {
 // Dynamic IOMMU Second-Level Paging Engine
 // -----------------------------------------------------------------------------
 
-use spin::Mutex;
+fn validate_dma_range(phys_addr: u64, pages: u64) -> Result<u64, &'static str> {
+    if (phys_addr & 0xFFF) != 0 {
+        return Err("IOMMU: phys_addr is not 4KB aligned");
+    }
+    if pages == 0 {
+        return Err("IOMMU: pages must be greater than 0");
+    }
+    let byte_len = pages.checked_mul(4096).ok_or("IOMMU: DMA page count overflow")?;
+    let end_addr = phys_addr
+        .checked_add(byte_len)
+        .ok_or("IOMMU: DMA physical range overflow")?;
+    if end_addr > IOMMU_MAX_48BIT_ADDR {
+        return Err("IOMMU: DMA range exceeds 48-bit address width");
+    }
+    Ok(end_addr)
+}
 
-pub static IOMMU_DOMAIN1_PML4: Mutex<Option<u64>> = Mutex::new(None);
+fn push_mapped_run(runs: &mut Vec<(u64, u64)>, page_phys: u64) -> Result<(), &'static str> {
+    if let Some((start, count)) = runs.last_mut() {
+        if *start + *count * 4096 == page_phys {
+            *count += 1;
+            return Ok(());
+        }
+    }
+    runs.try_reserve(1)
+        .map_err(|_| "IOMMU: heap out of memory tracking rollback")?;
+    runs.push((page_phys, 1));
+    Ok(())
+}
 
-/// Dynamically maps a physical DMA range `[phys_addr .. phys_addr + pages * 4096]`
-/// into Domain 1 (RTL8139) 2nd-Level page table.
-pub fn map_iommu_dma_range(phys_addr: u64, pages: u64) {
-    let pml4_lock = IOMMU_DOMAIN1_PML4.lock();
-    let pml4_phys = match *pml4_lock {
-        Some(addr) => addr,
-        None => return,
+unsafe fn table_all_zero(entries: &[u64]) -> bool {
+    entries.iter().all(|&e| e == 0)
+}
+
+unsafe fn unmap_range_and_prune(pml4_phys: u64, phys_addr: u64, pages: u64) {
+    let phys_offset = crate::memory::PHYS_OFFSET;
+    let pml4_entries = core::slice::from_raw_parts_mut((phys_offset + pml4_phys) as *mut u64, 512);
+    let mut addr = phys_addr;
+    let end_addr = phys_addr + pages * 4096;
+
+    while addr < end_addr {
+        let pml4_idx = ((addr >> 39) & 0x1FF) as usize;
+        if (pml4_entries[pml4_idx] & IOMMU_SLPT_PRESENT_MASK) == 0 {
+            let next = ((addr >> 39) + 1) << 39;
+            addr = next.min(end_addr);
+            continue;
+        }
+        let pdpt_phys = pml4_entries[pml4_idx] & !0xFFF;
+        let pdpt_entries = core::slice::from_raw_parts_mut((phys_offset + pdpt_phys) as *mut u64, 512);
+
+        let pdpt_idx = ((addr >> 30) & 0x1FF) as usize;
+        if (pdpt_entries[pdpt_idx] & IOMMU_SLPT_PRESENT_MASK) == 0 {
+            let next = ((addr >> 30) + 1) << 30;
+            addr = next.min(end_addr);
+            continue;
+        }
+        let pd_phys = pdpt_entries[pdpt_idx] & !0xFFF;
+        let pd_entries = core::slice::from_raw_parts_mut((phys_offset + pd_phys) as *mut u64, 512);
+
+        let pd_idx = ((addr >> 21) & 0x1FF) as usize;
+        if (pd_entries[pd_idx] & IOMMU_SLPT_PRESENT_MASK) == 0 {
+            let next = ((addr >> 21) + 1) << 21;
+            addr = next.min(end_addr);
+            continue;
+        }
+        let pt_phys = pd_entries[pd_idx] & !0xFFF;
+        let pt_entries = core::slice::from_raw_parts_mut((phys_offset + pt_phys) as *mut u64, 512);
+
+        let next_2mb = (((addr >> 21) + 1) << 21).min(end_addr);
+        while addr < next_2mb {
+            let pt_idx = ((addr >> 12) & 0x1FF) as usize;
+            pt_entries[pt_idx] = 0;
+            addr += 4096;
+        }
+
+        // Prune empty PT -> PD -> PDPT hierarchy back to frame pool
+        if table_all_zero(pt_entries) {
+            pd_entries[pd_idx] = 0;
+            crate::memory::user_free_frame(PhysFrame::containing_address(PhysAddr::new(pt_phys)));
+
+            if table_all_zero(pd_entries) {
+                pdpt_entries[pdpt_idx] = 0;
+                crate::memory::user_free_frame(PhysFrame::containing_address(PhysAddr::new(pd_phys)));
+
+                if table_all_zero(pdpt_entries) {
+                    pml4_entries[pml4_idx] = 0;
+                    crate::memory::user_free_frame(PhysFrame::containing_address(PhysAddr::new(pdpt_phys)));
+                }
+            }
+        }
+    }
+}
+
+unsafe fn rollback_mapped_runs(pml4_phys: u64, runs: &[(u64, u64)]) {
+    for &(start, count) in runs {
+        unmap_range_and_prune(pml4_phys, start, count);
+    }
+}
+
+fn free_slpt_hierarchy(pml4_phys: u64) {
+    let phys_offset = unsafe { crate::memory::PHYS_OFFSET };
+    unsafe {
+        let pml4 = core::slice::from_raw_parts((phys_offset + pml4_phys) as *const u64, 512);
+        for &pml4e in pml4.iter() {
+            if (pml4e & IOMMU_SLPT_PRESENT_MASK) == 0 {
+                continue;
+            }
+            let pdpt_phys = pml4e & !0xFFF;
+            let pdpt = core::slice::from_raw_parts((phys_offset + pdpt_phys) as *const u64, 512);
+            for &pdpte in pdpt.iter() {
+                if (pdpte & IOMMU_SLPT_PRESENT_MASK) == 0 {
+                    continue;
+                }
+                let pd_phys = pdpte & !0xFFF;
+                let pd = core::slice::from_raw_parts((phys_offset + pd_phys) as *const u64, 512);
+                for &pde in pd.iter() {
+                    if (pde & IOMMU_SLPT_PRESENT_MASK) == 0 {
+                        continue;
+                    }
+                    let pt_phys = pde & !0xFFF;
+                    crate::memory::user_free_frame(PhysFrame::containing_address(PhysAddr::new(pt_phys)));
+                }
+                crate::memory::user_free_frame(PhysFrame::containing_address(PhysAddr::new(pd_phys)));
+            }
+            crate::memory::user_free_frame(PhysFrame::containing_address(PhysAddr::new(pdpt_phys)));
+        }
+        crate::memory::user_free_frame(PhysFrame::containing_address(PhysAddr::new(pml4_phys)));
+    }
+}
+
+fn teardown_domain1_slpt() {
+    let pml4_to_free = IOMMU_STATE.lock().domain1_pml4.take();
+    if let Some(pml4_phys) = pml4_to_free {
+        free_slpt_hierarchy(pml4_phys);
+    }
+}
+
+unsafe fn get_or_alloc_slpt_table(
+    parent_entries: &[u64],
+    index: usize,
+    phys_offset: u64,
+    err_msg: &'static str,
+) -> Result<(u64, Option<PhysFrame>), &'static str> {
+    if (parent_entries[index] & IOMMU_SLPT_PRESENT_MASK) != 0 {
+        return Ok((parent_entries[index] & !0xFFF, None));
+    }
+    let frame = crate::memory::user_alloc_frame().ok_or(err_msg)?;
+    let addr = frame.start_address().as_u64();
+    core::ptr::write_bytes((phys_offset + addr) as *mut u8, 0, 4096);
+    Ok((addr, Some(frame)))
+}
+
+unsafe fn map_single_slpt_page(
+    pml4_phys: u64,
+    phys_offset: u64,
+    page_phys: u64,
+    newly_mapped_runs: &mut Vec<(u64, u64)>,
+) -> Result<(), &'static str> {
+    let pml4_idx = ((page_phys >> 39) & 0x1FF) as usize;
+    let pdpt_idx = ((page_phys >> 30) & 0x1FF) as usize;
+    let pd_idx   = ((page_phys >> 21) & 0x1FF) as usize;
+    let pt_idx   = ((page_phys >> 12) & 0x1FF) as usize;
+
+    let pml4_entries = core::slice::from_raw_parts_mut((phys_offset + pml4_phys) as *mut u64, 512);
+    let (pdpt_phys, new_pdpt) =
+        get_or_alloc_slpt_table(pml4_entries, pml4_idx, phys_offset, "IOMMU: out of frames for PDPT")?;
+
+    let pdpt_entries = core::slice::from_raw_parts_mut((phys_offset + pdpt_phys) as *mut u64, 512);
+    let (pd_phys, new_pd) = match get_or_alloc_slpt_table(
+        pdpt_entries,
+        pdpt_idx,
+        phys_offset,
+        "IOMMU: out of frames for PD",
+    ) {
+        Ok(res) => res,
+        Err(e) => {
+            if let Some(f) = new_pdpt {
+                crate::memory::user_free_frame(f);
+            }
+            return Err(e);
+        }
     };
 
-    let phys_offset = unsafe { crate::memory::PHYS_OFFSET };
-    let pml4_virt = (phys_offset + pml4_phys) as *mut u64;
+    let pd_entries = core::slice::from_raw_parts_mut((phys_offset + pd_phys) as *mut u64, 512);
+    let (pt_phys, new_pt) = match get_or_alloc_slpt_table(
+        pd_entries,
+        pd_idx,
+        phys_offset,
+        "IOMMU: out of frames for PT",
+    ) {
+        Ok(res) => res,
+        Err(e) => {
+            if let Some(f) = new_pd {
+                crate::memory::user_free_frame(f);
+            }
+            if let Some(f) = new_pdpt {
+                crate::memory::user_free_frame(f);
+            }
+            return Err(e);
+        }
+    };
 
-    for i in 0..pages {
-        let page_phys = phys_addr + i * 4096;
-        let pml4_idx = ((page_phys >> 39) & 0x1FF) as usize;
-        let pdpt_idx = ((page_phys >> 30) & 0x1FF) as usize;
-        let pd_idx   = ((page_phys >> 21) & 0x1FF) as usize;
-        let pt_idx   = ((page_phys >> 12) & 0x1FF) as usize;
-
-        unsafe {
-            let pml4_entries = core::slice::from_raw_parts_mut(pml4_virt, 512);
-
-            // 1. Get or allocate PDPT
-            let pdpt_phys = if (pml4_entries[pml4_idx] & (IOMMU_PTE_READ | IOMMU_PTE_WRITE)) != 0 {
-                pml4_entries[pml4_idx] & !0xFFF
-            } else {
-                let frame = crate::memory::user_alloc_frame().expect("IOMMU: out of frames for PDPT");
-                let addr = frame.start_address().as_u64();
-                core::ptr::write_bytes((phys_offset + addr) as *mut u8, 0, 4096);
-                pml4_entries[pml4_idx] = addr | IOMMU_PTE_READ | IOMMU_PTE_WRITE;
-                addr
-            };
-
-            // 2. Get or allocate PD
-            let pdpt_virt = (phys_offset + pdpt_phys) as *mut u64;
-            let pdpt_entries = core::slice::from_raw_parts_mut(pdpt_virt, 512);
-            let pd_phys = if (pdpt_entries[pdpt_idx] & (IOMMU_PTE_READ | IOMMU_PTE_WRITE)) != 0 {
-                pdpt_entries[pdpt_idx] & !0xFFF
-            } else {
-                let frame = crate::memory::user_alloc_frame().expect("IOMMU: out of frames for PD");
-                let addr = frame.start_address().as_u64();
-                core::ptr::write_bytes((phys_offset + addr) as *mut u8, 0, 4096);
-                pdpt_entries[pdpt_idx] = addr | IOMMU_PTE_READ | IOMMU_PTE_WRITE;
-                addr
-            };
-
-            // 3. Get or allocate PT
-            let pd_virt = (phys_offset + pd_phys) as *mut u64;
-            let pd_entries = core::slice::from_raw_parts_mut(pd_virt, 512);
-            let pt_phys = if (pd_entries[pd_idx] & (IOMMU_PTE_READ | IOMMU_PTE_WRITE)) != 0 {
-                pd_entries[pd_idx] & !0xFFF
-            } else {
-                let frame = crate::memory::user_alloc_frame().expect("IOMMU: out of frames for PT");
-                let addr = frame.start_address().as_u64();
-                core::ptr::write_bytes((phys_offset + addr) as *mut u8, 0, 4096);
-                pd_entries[pd_idx] = addr | IOMMU_PTE_READ | IOMMU_PTE_WRITE;
-                addr
-            };
-
-            // 4. Map the physical page in PT
-            let pt_virt = (phys_offset + pt_phys) as *mut u64;
-            let pt_entries = core::slice::from_raw_parts_mut(pt_virt, 512);
-            pt_entries[pt_idx] = page_phys | IOMMU_PTE_READ | IOMMU_PTE_WRITE;
+    let pt_entries = core::slice::from_raw_parts_mut((phys_offset + pt_phys) as *mut u64, 512);
+    if (pt_entries[pt_idx] & IOMMU_SLPT_PRESENT_MASK) == 0 {
+        if let Err(e) = push_mapped_run(newly_mapped_runs, page_phys) {
+            if let Some(f) = new_pt {
+                crate::memory::user_free_frame(f);
+            }
+            if let Some(f) = new_pd {
+                crate::memory::user_free_frame(f);
+            }
+            if let Some(f) = new_pdpt {
+                crate::memory::user_free_frame(f);
+            }
+            return Err(e);
         }
     }
 
-    crate::serial_println!(
-        "[IOMMU] Dynamically mapped DMA Range: 0x{:08X}..0x{:08X} ({} pages) into Domain 1 (RTL8139) 2nd-Level Page Table",
-        phys_addr, phys_addr + pages * 4096, pages
-    );
+    if new_pdpt.is_some() {
+        pml4_entries[pml4_idx] = pdpt_phys | IOMMU_SLPT_PRESENT_MASK;
+    }
+    if new_pd.is_some() {
+        pdpt_entries[pdpt_idx] = pd_phys | IOMMU_SLPT_PRESENT_MASK;
+    }
+    if new_pt.is_some() {
+        pd_entries[pd_idx] = pt_phys | IOMMU_SLPT_PRESENT_MASK;
+    }
+    pt_entries[pt_idx] = page_phys | IOMMU_SLPT_PRESENT_MASK;
+    Ok(())
 }
 
-/// Builds a 4-level page table identity-mapping the RTL8139 DMA region with Read + Write permissions.
+/// Dynamically maps a physical DMA range `[phys_addr .. phys_addr + pages * 4096]`
+/// into Domain 1 (RTL8139) 2nd-Level page table.
+///
+/// Validates alignment/bounds and rolls back all partial mappings and newly allocated
+/// page-table frames on OOM without panicking.
+pub fn map_iommu_dma_range(phys_addr: u64, pages: u64) -> Result<(), &'static str> {
+    let end_addr = validate_dma_range(phys_addr, pages)?;
+
+    let mapped = {
+        let state = IOMMU_STATE.lock();
+        let Some(pml4_phys) = state.domain1_pml4 else {
+            return Ok(());
+        };
+
+        let phys_offset = unsafe { crate::memory::PHYS_OFFSET };
+        let mut newly_mapped_runs: Vec<(u64, u64)> = Vec::new();
+
+        for i in 0..pages {
+            let page_phys = phys_addr + i * 4096;
+            unsafe {
+                if let Err(err) =
+                    map_single_slpt_page(pml4_phys, phys_offset, page_phys, &mut newly_mapped_runs)
+                {
+                    rollback_mapped_runs(pml4_phys, &newly_mapped_runs);
+                    if state.te_active && !newly_mapped_runs.is_empty() {
+                        let _ = invalidate_iotlb_global(state.base_phys, state.iro_offset);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        if state.te_active && state.caching_mode {
+            unsafe {
+                invalidate_iotlb_global(state.base_phys, state.iro_offset)?;
+            }
+        }
+        true
+    };
+
+    if mapped {
+        crate::serial_println!(
+            "[IOMMU] Dynamically mapped DMA Range: 0x{:08X}..0x{:08X} ({} pages) into Domain 1 2nd-Level Page Table",
+            phys_addr, end_addr, pages
+        );
+    }
+    Ok(())
+}
+
+/// Unmaps a physical DMA range `[phys_addr .. phys_addr + pages * 4096]` from
+/// Domain 1's 2nd-Level page table, pruning empty intermediate tables and running
+/// VT-d IOTLB global invalidation when translation is active.
+pub fn unmap_iommu_dma_range(phys_addr: u64, pages: u64) -> Result<(), &'static str> {
+    let end_addr = validate_dma_range(phys_addr, pages)?;
+
+    let unmapped = {
+        let state = IOMMU_STATE.lock();
+        let Some(pml4_phys) = state.domain1_pml4 else {
+            return Ok(());
+        };
+
+        unsafe {
+            unmap_range_and_prune(pml4_phys, phys_addr, pages);
+            if state.te_active {
+                invalidate_iotlb_global(state.base_phys, state.iro_offset)?;
+            }
+        }
+        true
+    };
+
+    if unmapped {
+        crate::serial_println!(
+            "[IOMMU] Unmapped DMA Range: 0x{:08X}..0x{:08X} ({} pages) from Domain 1 2nd-Level Page Table",
+            phys_addr, end_addr, pages
+        );
+    }
+    Ok(())
+}
+
+/// Read-only Domain 1 SLPT lookup for `phys_addr`.
+/// Returns `Some(pte)` when the 4KB page containing `phys_addr` is mapped with
+/// Read/Write permissions, or `None` when absent or Domain 1 SLPT is uninitialized.
+pub fn lookup_iommu_dma_mapping(phys_addr: u64) -> Option<u64> {
+    if phys_addr >= IOMMU_MAX_48BIT_ADDR {
+        return None;
+    }
+    let state = IOMMU_STATE.lock();
+    let pml4_phys = state.domain1_pml4?;
+    let phys_offset = unsafe { crate::memory::PHYS_OFFSET };
+
+    let pml4_idx = ((phys_addr >> 39) & 0x1FF) as usize;
+    let pdpt_idx = ((phys_addr >> 30) & 0x1FF) as usize;
+    let pd_idx   = ((phys_addr >> 21) & 0x1FF) as usize;
+    let pt_idx   = ((phys_addr >> 12) & 0x1FF) as usize;
+
+    unsafe {
+        let pml4 = core::slice::from_raw_parts((phys_offset + pml4_phys) as *const u64, 512);
+        let pml4e = pml4[pml4_idx];
+        if (pml4e & IOMMU_SLPT_PRESENT_MASK) == 0 {
+            return None;
+        }
+
+        let pdpt = core::slice::from_raw_parts((phys_offset + (pml4e & !0xFFF)) as *const u64, 512);
+        let pdpte = pdpt[pdpt_idx];
+        if (pdpte & IOMMU_SLPT_PRESENT_MASK) == 0 {
+            return None;
+        }
+
+        let pd = core::slice::from_raw_parts((phys_offset + (pdpte & !0xFFF)) as *const u64, 512);
+        let pde = pd[pd_idx];
+        if (pde & IOMMU_SLPT_PRESENT_MASK) == 0 {
+            return None;
+        }
+
+        let pt = core::slice::from_raw_parts((phys_offset + (pde & !0xFFF)) as *const u64, 512);
+        let pte = pt[pt_idx];
+        if (pte & IOMMU_SLPT_PRESENT_MASK) == 0 {
+            return None;
+        }
+        Some(pte)
+    }
+}
+
+/// Builds a 4-level page table for Domain 1 and maps all pre-registered DMA regions.
 fn build_second_level_paging_for_dma() -> Option<u64> {
     let phys_offset = unsafe { crate::memory::PHYS_OFFSET };
 
@@ -549,20 +1014,76 @@ fn build_second_level_paging_for_dma() -> Option<u64> {
         core::ptr::write_bytes(pml4_virt as *mut u8, 0, 4096);
     }
 
-    *IOMMU_DOMAIN1_PML4.lock() = Some(pml4_phys);
+    {
+        IOMMU_STATE.lock().domain1_pml4 = Some(pml4_phys);
+    }
 
     crate::serial_println!(
         "[IOMMU] 2nd-Level Page Table (Domain 1) initialized: PML4=0x{:08X} (Dynamic allocation ready)",
         pml4_phys
     );
 
-    // If DMA regions were already registered before IOMMU probe, map them immediately:
-    {
+    // Copy pre-registered DMA regions out of DMA_REGIONS and drop its lock
+    // before calling map_iommu_dma_range so locks never nest.
+    let pre_registered: Vec<(u64, u64)> = {
         let reg = crate::dma_region::DMA_REGIONS.lock();
-        for (_, &(phys, pages)) in reg.iter() {
-            crate::serial_println!("[IOMMU] Found pre-registered DMA region 0x{:08X} ({} pages), mapping now...", phys, pages);
+        reg.values().copied().collect()
+    };
+
+    for (phys, pages) in pre_registered {
+        crate::serial_println!(
+            "[IOMMU] Mapping pre-registered DMA region 0x{:08X} ({} pages)...",
+            phys, pages
+        );
+        if let Err(err) = map_iommu_dma_range(phys, pages) {
+            crate::serial_println!(
+                "[IOMMU] ERROR: Failed to map pre-registered DMA region 0x{:08X} ({} pages): {}",
+                phys, pages, err
+            );
+            teardown_domain1_slpt();
+            return None;
         }
     }
 
     Some(pml4_phys)
+}
+
+/// Installs a temporary Domain 1 SLPT PML4 for regression tests on platforms
+/// without ACPI DMAR hardware, returning the saved prior `IommuState`.
+#[cfg(feature = "kernel-regression")]
+pub fn enter_temporary_slpt_for_test() -> Option<IommuState> {
+    let pml4_frame = crate::memory::user_alloc_frame()?;
+    let pml4_phys = pml4_frame.start_address().as_u64();
+    let phys_offset = unsafe { crate::memory::PHYS_OFFSET };
+    unsafe {
+        core::ptr::write_bytes((phys_offset + pml4_phys) as *mut u8, 0, 4096);
+    }
+    let mut state = IOMMU_STATE.lock();
+    let prev = *state;
+    *state = IommuState {
+        base_phys: 0,
+        iro_offset: 0,
+        fro_offset: 0,
+        caching_mode: false,
+        te_active: false,
+        domain1_pml4: Some(pml4_phys),
+        target_bdf: (0, 2, 0),
+        num_fault_records: 0,
+    };
+    Some(prev)
+}
+
+/// Tears down the temporary Domain 1 SLPT installed by `enter_temporary_slpt_for_test`
+/// and restores `prev`.
+#[cfg(feature = "kernel-regression")]
+pub fn exit_temporary_slpt_for_test(prev: IommuState) {
+    let pml4_to_free = {
+        let mut state = IOMMU_STATE.lock();
+        let pml4 = state.domain1_pml4.take();
+        *state = prev;
+        pml4
+    };
+    if let Some(pml4_phys) = pml4_to_free {
+        free_slpt_hierarchy(pml4_phys);
+    }
 }

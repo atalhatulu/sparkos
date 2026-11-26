@@ -229,7 +229,27 @@ pub static DMA_REGIONS: Mutex<BTreeMap<u32, (u64, u64)>> = Mutex::new(BTreeMap::
 pub fn register_dma_region(cap_slot: u32, phys_addr: u64, pages: u64) {
     DMA_REGIONS.lock().insert(cap_slot, (phys_addr, pages));
     #[cfg(target_os = "none")]
-    crate::iommu::map_iommu_dma_range(phys_addr, pages);
+    if let Err(err) = crate::iommu::map_iommu_dma_range(phys_addr, pages) {
+        crate::serial_println!(
+            "[DMA] WARNING: IOMMU map failed for cap_slot={} (0x{:08X}, {} pages): {}",
+            cap_slot, phys_addr, pages, err
+        );
+    }
+}
+
+/// Unregisters a DMA region for `cap_slot` and unmaps it from Domain 1 IOMMU SLPT.
+pub fn unregister_dma_region(cap_slot: u32) -> Option<(u64, u64)> {
+    let removed = DMA_REGIONS.lock().remove(&cap_slot);
+    #[cfg(target_os = "none")]
+    if let Some((phys_addr, pages)) = removed {
+        if let Err(err) = crate::iommu::unmap_iommu_dma_range(phys_addr, pages) {
+            crate::serial_println!(
+                "[DMA] WARNING: IOMMU unmap failed for cap_slot={} (0x{:08X}, {} pages): {}",
+                cap_slot, phys_addr, pages, err
+            );
+        }
+    }
+    removed
 }
 
 /// Looks up registered DMA region (phys_addr, pages).
@@ -497,5 +517,16 @@ mod tests {
             resolve_slot_cap(child, crate::cap::Rights::DMA).err(),
             Some(crate::cap::CapError::NoRights)
         );
+    }
+
+    #[test]
+    fn test_register_lookup_unregister_dma_region() {
+        let slot = 0xDEAD_BEEFu32;
+        assert_eq!(lookup_dma_region(slot), None);
+        register_dma_region(slot, 0x2000_0000, 3);
+        assert_eq!(lookup_dma_region(slot), Some((0x2000_0000, 3)));
+        assert_eq!(unregister_dma_region(slot), Some((0x2000_0000, 3)));
+        assert_eq!(lookup_dma_region(slot), None);
+        assert_eq!(unregister_dma_region(slot), None);
     }
 }
