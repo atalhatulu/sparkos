@@ -19,7 +19,10 @@ SECTIONS
         *(.rodata .rodata.*)
     }
 
+    . = ALIGN(4K);
+
     .data : ALIGN(4K) {
+        *(.got .got.*)
         *(.data .data.*)
     }
 

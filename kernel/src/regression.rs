@@ -203,6 +203,7 @@ pub fn run() {
     ipc_destroy_waiter_regression();
     sleep_mutex_regression();
     iommu_slpt_map_unmap_regression();
+    sdk_userspace_slice_regression();
     crate::regression_harden::run();
 
     crate::serial_println!("[REGRESSION] ALL PASS");
@@ -1021,6 +1022,32 @@ fn iommu_slpt_map_unmap_regression() {
     crate::serial_println!(
         "[REGRESSION] PASS IOMMU Domain 1 SLPT map, lookup, unmap, OOM rollback and unmapped denial"
     );
+}
+
+fn sdk_userspace_slice_regression() {
+    let baseline = memory::get_memory_stats().0;
+
+    let sdk_hello = include_bytes!("../../fixtures/sdk_hello.elf");
+    let pid_hello = process::exec_elf_proc("regression-sdk-hello", sdk_hello).unwrap();
+    let status_hello = process::waitpid(pid_hello).unwrap();
+    assert_eq!(status_hello, 0, "sdk_hello.elf exited with non-zero status {}", status_hello);
+    assert!(x86_64::instructions::interrupts::are_enabled(), "waitpid left interrupts disabled");
+    dispose(pid_hello);
+    assert_eq!(memory::get_memory_stats().0, baseline, "sdk_hello.elf leaked physical frames");
+    crate::serial_println!("[REGRESSION] PASS Ring-3 SDK hello.elf write/exit and address-space reclaim");
+
+    let sdk_slice = include_bytes!("../../fixtures/sdk_ipc_fs_slice.elf");
+    let pid_slice = process::exec_elf_proc("regression-sdk-ipc-fs-slice", sdk_slice).unwrap();
+    let status_slice = process::waitpid(pid_slice).unwrap();
+    assert_eq!(
+        status_slice, 0,
+        "sdk_ipc_fs_slice.elf exited with status {} (see [SLICE] serial markers)",
+        status_slice
+    );
+    assert!(x86_64::instructions::interrupts::are_enabled(), "waitpid left interrupts disabled");
+    dispose(pid_slice);
+    assert_eq!(memory::get_memory_stats().0, baseline, "sdk_ipc_fs_slice.elf leaked physical frames");
+    crate::serial_println!("[REGRESSION] PASS Ring-3 SDK ipc_fs_slice.elf IPC/FS/EFAULT/ENOSYS vertical slice");
 }
 
 

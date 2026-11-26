@@ -1,8 +1,17 @@
 #![no_std]
 //! SparkOS Official Userspace SDK & Runtime Library (`libspark`)
 //!
-//! Provides userspace system call wrappers (int 0x80 ABI), standard data types,
-//! libspark_ui widget framework, and font helpers.
+//! Provides userspace system call wrappers (`int 0x80` ABI), standard data types,
+//! `libspark_ui` widget framework, and font helpers.
+//!
+//! ## `int 0x80` Syscall Register Convention
+//! - `rax`: syscall number (`SYS_*` from `spark-abi`) on entry, return value (or negative errno) on exit
+//! - `rdi`: `arg1`
+//! - `rsi`: `arg2`
+//! - `rdx`: `arg3`
+//! - `r10`: `arg4`
+//! - `r8`:  `arg5`
+//! - Kernel (`syscall_entry` in `kernel/src/interrupts.rs`) preserves all GP registers except `rax`.
 
 #[cfg(feature = "alloc")]
 extern crate alloc;
@@ -207,9 +216,29 @@ pub mod fd {
     pub const O_RDWR: u64 = 2;
     pub const O_CREAT: u64 = 64;
 
+    pub const SEEK_SET: u64 = 0;
+    pub const SEEK_CUR: u64 = 1;
+    pub const SEEK_END: u64 = 2;
+
+    const MAX_PATH: usize = 256;
+
+    /// Copies `path` into a NUL-terminated stack buffer for the kernel ABI.
+    /// Rejects paths `>= MAX_PATH` bytes or containing interior NUL bytes.
+    fn copy_c_path(path: &str, buf: &mut [u8; MAX_PATH]) -> Result<u64, ErrorCode> {
+        let bytes = path.as_bytes();
+        if bytes.len() >= MAX_PATH || bytes.contains(&0) {
+            return Err(ErrorCode::Invalid);
+        }
+        buf[..bytes.len()].copy_from_slice(bytes);
+        buf[bytes.len()] = 0;
+        Ok(buf.as_ptr() as u64)
+    }
+
     /// Dosya açar ve dosya tanıtıcısı (FD) döner
     pub fn open(path: &str, flags: u64) -> Result<u64, ErrorCode> {
-        let ret = unsafe { raw_syscall3(SYS_OPEN, path.as_ptr() as u64, path.len() as u64, flags) as i64 };
+        let mut buf = [0u8; MAX_PATH];
+        let ptr = copy_c_path(path, &mut buf)?;
+        let ret = unsafe { raw_syscall2(SYS_OPEN, ptr, flags) as i64 };
         if ret >= 0 {
             Ok(ret as u64)
         } else {
@@ -222,6 +251,16 @@ pub mod fd {
         let ret = unsafe { raw_syscall1(SYS_CLOSE, fd) as i64 };
         if ret == 0 {
             Ok(())
+        } else {
+            Err(ErrorCode::from_i64(ret))
+        }
+    }
+
+    /// Açık bir dosya tanıtıcısının okuma/yazma imlecini taşır
+    pub fn lseek(fd: u64, offset: i64, whence: u64) -> Result<u64, ErrorCode> {
+        let ret = unsafe { raw_syscall3(SYS_LSEEK, fd, offset as u64, whence) as i64 };
+        if ret >= 0 {
+            Ok(ret as u64)
         } else {
             Err(ErrorCode::from_i64(ret))
         }
@@ -269,7 +308,9 @@ pub mod fd {
 
     /// Yeni bir dizin oluşturur
     pub fn mkdir(path: &str) -> Result<(), ErrorCode> {
-        let ret = unsafe { raw_syscall1(SYS_MKDIR, path.as_ptr() as u64) as i64 };
+        let mut buf = [0u8; MAX_PATH];
+        let ptr = copy_c_path(path, &mut buf)?;
+        let ret = unsafe { raw_syscall1(SYS_MKDIR, ptr) as i64 };
         if ret == 0 {
             Ok(())
         } else {
@@ -279,11 +320,13 @@ pub mod fd {
 
     /// Dosya veya dizin durumunu ve boyutunu sorgular
     pub fn stat(path: &str) -> Result<FileStat, ErrorCode> {
+        let mut buf = [0u8; MAX_PATH];
+        let ptr = copy_c_path(path, &mut buf)?;
         let mut stat_buf = FileStat::default();
         let ret = unsafe {
             raw_syscall2(
                 SYS_STAT,
-                path.as_ptr() as u64,
+                ptr,
                 &mut stat_buf as *mut FileStat as u64,
             ) as i64
         };
@@ -314,7 +357,9 @@ pub mod ipc {
 
     /// IPC uç noktasına mesaj gönderir
     pub fn send(ep_id: u32, data: &[u8]) -> Result<(), ErrorCode> {
-        let ret = unsafe { raw_syscall3(SYS_IPC_SEND, ep_id as u64, data.as_ptr() as u64, data.len() as u64) as i64 };
+        let ret = unsafe {
+            raw_syscall5(SYS_IPC_SEND, ep_id as u64, data.as_ptr() as u64, data.len() as u64, 0, 0) as i64
+        };
         if ret == 0 {
             Ok(())
         } else {
@@ -324,7 +369,9 @@ pub mod ipc {
 
     /// IPC uç noktasından non-blocking mesaj alır
     pub fn try_recv(ep_id: u32, buf: &mut [u8]) -> Result<usize, ErrorCode> {
-        let ret = unsafe { raw_syscall3(SYS_IPC_TRY_RECV, ep_id as u64, buf.as_mut_ptr() as u64, buf.len() as u64) as i64 };
+        let ret = unsafe {
+            raw_syscall5(SYS_IPC_TRY_RECV, ep_id as u64, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0) as i64
+        };
         if ret >= 0 {
             Ok(ret as usize)
         } else {
@@ -788,19 +835,17 @@ pub mod terminal {
 pub mod fs {
     use super::*;
 
-    pub use super::fd::{open, close, read, write, O_RDONLY, O_WRONLY, O_RDWR, O_CREAT};
+    pub use super::fd::{open, close, lseek, read, write, stat, FileStat, O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, SEEK_SET, SEEK_CUR, SEEK_END};
 
     /// Yeni bir dizin oluşturur
     pub fn mkdir(path: &str) -> Result<(), ErrorCode> {
-        let fd = open(path, O_CREAT | O_RDWR)?;
-        close(fd)?;
-        Ok(())
+        super::fd::mkdir(path)
     }
 
-    /// Dosya veya dizini siler
+    /// Dosya veya dizini siler (henüz çekirdek syscall'ı mevcut değil)
     pub fn unlink(path: &str) -> Result<(), ErrorCode> {
         let _ = path;
-        Ok(())
+        Err(ErrorCode::NotSupported)
     }
 }
 

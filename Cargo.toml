@@ -10,6 +10,7 @@ exclude = [
     "sdk/examples/gui-demo",
     "sdk/examples/gui-showcase",
     "sdk/examples/hello",
+    "sdk/examples/ipc_fs_slice",
     "sdk/examples/ls",
     "sdk/examples/terminal",
     "sdk/libspark_ui",

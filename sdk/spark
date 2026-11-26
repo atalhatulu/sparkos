@@ -30,7 +30,25 @@ cmd_new() {
     fi
 
     echo "==> Yeni SparkOS uygulaması oluşturuluyor: $app_name"
-    mkdir -p "$app_name/src"
+    mkdir -p "$app_name/src" "$app_name/.cargo"
+
+    cat <<EOF > "$app_name/rust-toolchain.toml"
+[toolchain]
+channel = "nightly-2026-08-08"
+components = ["rust-src", "llvm-tools-preview"]
+EOF
+
+    cat <<EOF > "$app_name/.cargo/config.toml"
+[unstable]
+build-std = ["core", "compiler_builtins", "alloc"]
+build-std-features = ["compiler-builtins-mem"]
+
+[build]
+target = "x86_64-unknown-none"
+
+[target.x86_64-unknown-none]
+rustflags = ["-C", "relocation-model=static"]
+EOF
 
     cat <<EOF > "$app_name/Cargo.toml"
 [package]
