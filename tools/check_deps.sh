@@ -20,7 +20,7 @@ GROUP_A_FILES = [
     "cap.rs", "ipc.rs", "sync.rs", "syscall.rs", "syscall_cap.rs", "syscall_storage.rs",
     "smp.rs", "acpi.rs", "iommu.rs", "dma_region.rs", "klog.rs", "panic.rs",
     "ktrace.rs", "serial.rs", "perf.rs", "perf_histogram.rs", "irq_mutex.rs",
-    "sec_mem.rs", "elf.rs", "user.rs", "fd.rs"
+    "sec_mem.rs", "elf.rs", "user.rs", "fd.rs", "mem_object.rs"
 ]
 
 NON_A_MODULES = {

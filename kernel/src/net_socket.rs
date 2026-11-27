@@ -43,6 +43,8 @@ pub struct Socket {
     pub tcp_ack: u32,
 }
 
+pub const SOCKET_FD_BASE: usize = 1024;
+
 pub struct SocketTable {
     sockets: [Option<Socket>; 64],
     next_fd: usize,
@@ -54,7 +56,7 @@ impl SocketTable {
         const INIT: Option<Socket> = None;
         SocketTable {
             sockets: [INIT; 64],
-            next_fd: 0,
+            next_fd: SOCKET_FD_BASE,
             next_port: 49152,
         }
     }
@@ -236,7 +238,7 @@ pub fn sys_socket(domain: u64, kind: u64) -> u64 {
     if domain != 2 && domain != 0 {
         // AF_INET only (allow 0 as "don't care" for simplicity).
         crate::serial_println!("[SOCKET] Unsupported address family: {}", domain);
-        return u64::MAX;
+        return spark_abi::errno::EINVAL_RET;
     }
     let st = match kind {
         1 => SocketType::Tcp,
@@ -247,16 +249,28 @@ pub fn sys_socket(domain: u64, kind: u64) -> u64 {
         Some(fd) => {
             // Asama 2 (B2 provision): başarılı socket fd için capability kaydı;
             // yoksa SYS_SEND/RECV/CONNECT gating (IO=8) EACCES döner.
-            if let Ok(cap) = crate::cap::create_object(crate::cap::ObjectKind::Fd) {
-                let _ = crate::syscall_cap::add_fd_to_current(
-                    fd as u32,
-                    cap,
-                    crate::cap::Rights(11), // READ|WRITE|IO
-                );
+            let cap = match crate::cap::create_object(crate::cap::ObjectKind::Fd) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = close_socket_fd(fd);
+                    return e.to_errno_ret();
+                }
+            };
+            if let Err(e) = crate::syscall_cap::add_fd_to_current(
+                fd as u32,
+                cap,
+                crate::cap::Rights(11), // READ|WRITE|IO
+            ) {
+                let _ = crate::cap::close(cap);
+                let _ = close_socket_fd(fd);
+                return e.to_errno_ret();
             }
+            // add_fd_to_current grants a child handle into the process cap_table;
+            // close the intermediate root handle so its slot is not leaked.
+            let _ = crate::cap::close(cap);
             fd as u64
         }
-        None => u64::MAX,
+        None => spark_abi::errno::ENOMEM_RET,
     }
 }
 
@@ -286,7 +300,7 @@ pub fn sys_connect(fd: u64, ip_packed: u64, port: u64) -> u64 {
         let table = SOCKET_TABLE.lock();
         match find_slot(fd as usize).and_then(|i| table.sockets[i].as_ref()) {
             Some(s) => s.sock_type == SocketType::Tcp,
-            None => return u64::MAX,
+            None => return spark_abi::errno::EBADF_RET,
         }
     };
 
@@ -295,7 +309,7 @@ pub fn sys_connect(fd: u64, ip_packed: u64, port: u64) -> u64 {
         let mut table = SOCKET_TABLE.lock();
         let need_port = match find_slot(fd as usize).and_then(|i| table.sockets[i].as_ref()) {
             Some(s) => s.local_port == 0,
-            None => return u64::MAX,
+            None => return spark_abi::errno::EBADF_RET,
         };
         // Allocate a port before taking a mutable borrow of the slot.
         let lp = if need_port {
@@ -303,7 +317,7 @@ pub fn sys_connect(fd: u64, ip_packed: u64, port: u64) -> u64 {
         } else {
             match find_slot(fd as usize).and_then(|i| table.sockets[i].as_ref()) {
                 Some(s) => s.local_port,
-                None => return u64::MAX,
+                None => return spark_abi::errno::EBADF_RET,
             }
         };
         if let Some(i) = find_slot(fd as usize) {
@@ -322,7 +336,7 @@ pub fn sys_connect(fd: u64, ip_packed: u64, port: u64) -> u64 {
     if is_tcp {
         if !tcp_handshake(fd as usize) {
             crate::serial_println!("[SOCKET] TCP handshake failed (fd {})", fd);
-            return u64::MAX;
+            return spark_abi::errno::EIO_RET;
         }
     } else {
         send_udp_packet(local_port, addr, &[]);
@@ -339,7 +353,7 @@ pub fn sys_send(fd: u64, buf_ptr: u64, len: u64) -> u64 {
         Ok(d) => d,
         Err(_) => {
             crate::serial_println!("[SOCKET] send EFAULT");
-            return (-14i64) as u64; // -EFAULT
+            return spark_abi::errno::EFAULT_RET;
         }
     };
 
@@ -354,13 +368,13 @@ pub fn sys_send(fd: u64, buf_ptr: u64, len: u64) -> u64 {
                 s.tcp_ack,
                 s.state == SocketState::Connected,
             ),
-            None => return u64::MAX,
+            None => return spark_abi::errno::EBADF_RET,
         }
     };
 
     let Some(addr) = remote else {
         crate::serial_println!("[SOCKET] send: not connected (fd {})", fd);
-        return u64::MAX;
+        return spark_abi::errno::EINVAL_RET;
     };
 
     match sock_type {
@@ -372,7 +386,7 @@ pub fn sys_send(fd: u64, buf_ptr: u64, len: u64) -> u64 {
         SocketType::Tcp => {
             if !established {
                 crate::serial_println!("[SOCKET] send: TCP not established (fd {})", fd);
-                return u64::MAX;
+                return spark_abi::errno::EINVAL_RET;
             }
             send_tcp_data(local_port, addr, tcp_seq, tcp_ack, &data);
             // Advance our send sequence by the number of payload bytes.
@@ -394,27 +408,26 @@ pub fn sys_send(fd: u64, buf_ptr: u64, len: u64) -> u64 {
 pub fn sys_recv(fd: u64, buf_ptr: u64, len: u64) -> u64 {
     let popped = {
         let mut table = SOCKET_TABLE.lock();
-        if let Some(i) = find_slot_locked(&table, fd as usize) {
-            if let Some(sock) = &mut table.sockets[i] {
-                if !sock.rx_buffer.is_empty() {
-                    let n = core::cmp::min(sock.rx_buffer[0].len(), len as usize);
-                    if crate::sec_mem::check_user_write_range(buf_ptr, n).is_err() {
-                        return (-14i64) as u64; // -EFAULT
-                    }
-                    Some((sock.rx_buffer.remove(0), n))
-                } else {
-                    None
+        let Some(i) = find_slot_locked(&table, fd as usize) else {
+            return spark_abi::errno::EBADF_RET;
+        };
+        if let Some(sock) = &mut table.sockets[i] {
+            if !sock.rx_buffer.is_empty() {
+                let n = core::cmp::min(sock.rx_buffer[0].len(), len as usize);
+                if crate::sec_mem::check_user_write_range(buf_ptr, n).is_err() {
+                    return spark_abi::errno::EFAULT_RET;
                 }
+                Some((sock.rx_buffer.remove(0), n))
             } else {
                 None
             }
         } else {
-            None
+            return spark_abi::errno::EBADF_RET;
         }
     };
     if let Some((data, n)) = popped {
         if crate::sec_mem::copy_to_user(buf_ptr, &data[..n]).is_err() {
-            return (-14i64) as u64; // -EFAULT
+            return spark_abi::errno::EFAULT_RET;
         }
         crate::serial_println!("[SOCKET] recv {} bytes (fd {})", n, fd);
         return n as u64;
@@ -434,7 +447,7 @@ pub fn connect(fd: usize, addr: SocketAddr) -> bool {
         | ((addr.ip[2] as u64) << 8)
         | (addr.ip[3] as u64);
     let ret = sys_connect(fd as u64, ip_packed, addr.port as u64);
-    ret != u64::MAX
+    ret == 0
 }
 
 pub fn send(fd: usize, data: &[u8]) -> bool {
@@ -493,16 +506,23 @@ pub fn recv(fd: usize) -> Option<Vec<u8>> {
     None
 }
 
-pub fn close(fd: usize) {
+/// Remove a socket from `SOCKET_TABLE` by fd, freeing its state and RX buffers.
+/// Returns `true` if a socket with `fd` was present and removed, `false` otherwise.
+pub fn close_socket_fd(fd: usize) -> bool {
     let mut table = SOCKET_TABLE.lock();
     for i in 0..64 {
-        if let Some(sock) = &mut table.sockets[i] {
+        if let Some(sock) = &table.sockets[i] {
             if sock.fd == fd {
                 table.sockets[i] = None;
-                return;
+                return true;
             }
         }
     }
+    false
+}
+
+pub fn close(fd: usize) {
+    let _ = close_socket_fd(fd);
 }
 
 pub fn deliver_packet_to_socket(sock_type: SocketType, dest_port: u16, data: &[u8]) {

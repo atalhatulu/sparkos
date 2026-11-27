@@ -648,6 +648,39 @@ fn test_smap_and_copy_user_helpers() {
     );
 }
 
+fn test_socket_fd_base_and_close() {
+    use crate::net_socket::{close_socket_fd, sys_socket, SOCKET_FD_BASE};
+
+    let ret = sys_socket(2, 2); // AF_INET, UDP
+    let signed = ret as i64;
+    assert!(
+        signed >= 0,
+        "sys_socket(2, 2) returned negative errno {}",
+        signed
+    );
+    let fd = ret as usize;
+    assert!(
+        fd >= SOCKET_FD_BASE && fd >= 1024,
+        "socket fd {} must be >= SOCKET_FD_BASE (1024)",
+        fd
+    );
+    assert!(
+        close_socket_fd(fd),
+        "close_socket_fd({}) must return true on first close",
+        fd
+    );
+    assert!(
+        !close_socket_fd(fd),
+        "close_socket_fd({}) must return false on second close",
+        fd
+    );
+    let _ = crate::syscall_cap::remove_fd_from_current(fd as u32);
+    serial_println!(
+        "[REGRESSION] PASS Harden socket fd >= 1024 (fd={}) and close_socket_fd idempotency",
+        fd
+    );
+}
+
 pub fn run() {
     test_caller_identity_and_dispatchers();
     test_sec_mem_page_end_cstr_and_negative_paths();
@@ -656,4 +689,5 @@ pub fn run() {
     test_cow_nx_and_map_user_phys_bounds();
     test_per_process_fd_isolation_and_lseek();
     test_abi_affinity_caperror_and_waitpid_encoding();
+    test_socket_fd_base_and_close();
 }
