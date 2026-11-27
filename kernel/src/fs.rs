@@ -536,42 +536,80 @@ fn serialize(node: &FsNode, buf: &mut Vec<u8>) {
     }
 }
 
-fn deserialize(data: &[u8], offset: &mut usize) -> Option<FsNode> {
-    if *offset >= data.len() { return None; }
-    let typ = data[*offset];
+pub const MAX_FILE_SIZE: usize = 16 * 1024 * 1024;
+pub const MAX_FS_DEPTH: usize = 32;
+pub const MAX_FS_CHILDREN: usize = 4096;
+
+fn read_u8(data: &[u8], offset: &mut usize) -> Result<u8, &'static str> {
+    if *offset >= data.len() {
+        return Err("SPFS unexpected EOF");
+    }
+    let val = data[*offset];
     *offset += 1;
+    Ok(val)
+}
+
+fn read_u32_le(data: &[u8], offset: &mut usize) -> Result<u32, &'static str> {
+    let end = offset.checked_add(4).ok_or("SPFS offset overflow")?;
+    if end > data.len() {
+        return Err("SPFS truncated u32");
+    }
+    let bytes: [u8; 4] = data[*offset..end].try_into().map_err(|_| "SPFS invalid u32")?;
+    *offset = end;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn read_slice<'a>(data: &'a [u8], offset: &mut usize, len: usize) -> Result<&'a [u8], &'static str> {
+    let end = offset.checked_add(len).ok_or("SPFS offset overflow")?;
+    if end > data.len() {
+        return Err("SPFS truncated slice");
+    }
+    let slice = &data[*offset..end];
+    *offset = end;
+    Ok(slice)
+}
+
+pub fn deserialize(data: &[u8], offset: &mut usize, depth: usize) -> Result<FsNode, &'static str> {
+    if depth >= MAX_FS_DEPTH {
+        return Err("SPFS max depth exceeded");
+    }
+    let typ = read_u8(data, offset)?;
     if typ == 1 {
-        let name_len = u32::from_le_bytes(data[*offset..*offset+4].try_into().ok()?) as usize;
-        *offset += 4;
-        let name = core::str::from_utf8(&data[*offset..*offset+name_len]).ok()?.to_string();
-        *offset += name_len;
-        let content_len = u32::from_le_bytes(data[*offset..*offset+4].try_into().ok()?) as usize;
-        *offset += 4;
-        let content = data[*offset..*offset+content_len].to_vec();
-        *offset += content_len;
-        Some(FsNode::File { name, content })
-    } else if typ == 2 {
-        let name_len = u32::from_le_bytes(data[*offset..*offset+4].try_into().ok()?) as usize;
-        *offset += 4;
-        let name = core::str::from_utf8(&data[*offset..*offset+name_len]).ok()?.to_string();
-        *offset += name_len;
-        let child_count = u32::from_le_bytes(data[*offset..*offset+4].try_into().ok()?) as usize;
-        *offset += 4;
-        let mut children = Vec::new();
-        for _ in 0..child_count {
-            if let Some(child) = deserialize(data, offset) {
-                children.push(child);
-            }
+        let name_len = read_u32_le(data, offset)? as usize;
+        let name_bytes = read_slice(data, offset, name_len)?;
+        let name = core::str::from_utf8(name_bytes)
+            .map_err(|_| "SPFS invalid UTF-8 name")?
+            .to_string();
+        let content_len = read_u32_le(data, offset)? as usize;
+        if content_len > MAX_FILE_SIZE {
+            return Err("SPFS file too large");
         }
-        Some(FsNode::Directory { name, children })
+        let content = read_slice(data, offset, content_len)?.to_vec();
+        Ok(FsNode::File { name, content })
+    } else if typ == 2 {
+        let name_len = read_u32_le(data, offset)? as usize;
+        let name_bytes = read_slice(data, offset, name_len)?;
+        let name = core::str::from_utf8(name_bytes)
+            .map_err(|_| "SPFS invalid UTF-8 name")?
+            .to_string();
+        let child_count = read_u32_le(data, offset)? as usize;
+        if child_count > MAX_FS_CHILDREN {
+            return Err("SPFS too many children");
+        }
+        let mut children = Vec::with_capacity(child_count.min(64));
+        for _ in 0..child_count {
+            children.push(deserialize(data, offset, depth + 1)?);
+        }
+        Ok(FsNode::Directory { name, children })
     } else if typ == 3 {
-        let name_len = u32::from_le_bytes(data[*offset..*offset+4].try_into().ok()?) as usize;
-        *offset += 4;
-        let name = core::str::from_utf8(&data[*offset..*offset+name_len]).ok()?.to_string();
-        *offset += name_len;
-        Some(FsNode::Device { name })
+        let name_len = read_u32_le(data, offset)? as usize;
+        let name_bytes = read_slice(data, offset, name_len)?;
+        let name = core::str::from_utf8(name_bytes)
+            .map_err(|_| "SPFS invalid UTF-8 name")?
+            .to_string();
+        Ok(FsNode::Device { name })
     } else {
-        None
+        Err("SPFS unknown node type")
     }
 }
 
@@ -666,7 +704,7 @@ pub fn load_from_disk() {
     }
 
     let mut offset = 0;
-    if let Some(node) = deserialize(&data[..size], &mut offset) {
+    if let Ok(node) = deserialize(&data[..size], &mut offset, 0) {
         *VFS.lock() = node;
     }
 
@@ -1109,10 +1147,14 @@ pub fn write_file_chunk(path: &str, offset: usize, buf: &[u8]) -> Result<usize, 
         for child in children.iter_mut() {
             if child.name() == *name {
                 if let FsNode::File { content: ref mut content_vec, .. } = child {
-                    if offset + buf.len() > content_vec.len() {
-                        content_vec.resize(offset + buf.len(), 0);
+                    let end = offset.checked_add(buf.len()).ok_or("Dosya boyutu tasti")?;
+                    if end > MAX_FILE_SIZE {
+                        return Err("Dosya boyutu limiti asildi");
                     }
-                    content_vec[offset..offset + buf.len()].copy_from_slice(buf);
+                    if end > content_vec.len() {
+                        content_vec.resize(end, 0);
+                    }
+                    content_vec[offset..end].copy_from_slice(buf);
                     found = true;
                     break;
                 } else {
@@ -1122,11 +1164,15 @@ pub fn write_file_chunk(path: &str, offset: usize, buf: &[u8]) -> Result<usize, 
         }
         
         if !found {
-            let mut content_vec = Vec::new();
-            if offset + buf.len() > 0 {
-                content_vec.resize(offset + buf.len(), 0);
+            let end = offset.checked_add(buf.len()).ok_or("Dosya boyutu tasti")?;
+            if end > MAX_FILE_SIZE {
+                return Err("Dosya boyutu limiti asildi");
             }
-            content_vec[offset..offset + buf.len()].copy_from_slice(buf);
+            let mut content_vec = Vec::new();
+            if end > 0 {
+                content_vec.resize(end, 0);
+            }
+            content_vec[offset..end].copy_from_slice(buf);
             children.push(FsNode::File {
                 name: name.to_string(),
                 content: content_vec,

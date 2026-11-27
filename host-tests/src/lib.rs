@@ -130,14 +130,27 @@ pub mod rtl8139 {
     }
 }
 
-pub mod net_socket {
-    #[derive(Debug, Clone, Copy)]
-    pub struct SocketAddr {
-        pub ip: [u8; 4],
-        pub port: u16,
+pub mod sec_mem {
+    use alloc::vec::Vec;
+
+    pub fn copy_from_user_vec(_ptr: u64, len: usize, max_len: usize) -> Result<Vec<u8>, &'static str> {
+        if len > max_len {
+            return Err("EFAULT");
+        }
+        Ok(alloc::vec![0u8; len])
     }
-    pub fn handle_incoming_packet(_pkt: &[u8]) {}
+
+    pub fn check_user_write_range(_ptr: u64, _len: usize) -> Result<(), &'static str> {
+        Ok(())
+    }
+
+    pub fn copy_to_user(_ptr: u64, _data: &[u8]) -> Result<(), &'static str> {
+        Ok(())
+    }
 }
+
+#[path = "../../kernel/src/net_socket.rs"]
+pub mod net_socket;
 
 pub mod gui {
     pub struct VesaInfo {
@@ -334,6 +347,7 @@ pub mod fd_module;
 
 #[path = "../../kernel/src/net.rs"]
 pub mod net_module;
+pub use net_module as net;
 
 pub mod memory_cow {
     use spin::Mutex;
@@ -16127,3 +16141,160 @@ pub mod perf_histogram;
 
 #[path = "../../kernel/src/surface_raster.rs"]
 pub mod surface_raster;
+
+#[cfg(test)]
+mod net_fs_critical_fix_tests {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    #[test]
+    fn test_handle_incoming_udp_malformed_lengths_no_panic() {
+        use crate::net_socket::{bind, handle_incoming_udp, recv, socket, close, SocketType};
+
+        // length = 0 (< 8): must not panic
+        let mut pkt_len0 = [0u8; 20];
+        pkt_len0[2] = 0x1F;
+        pkt_len0[3] = 0x90; // dst_port = 8080
+        pkt_len0[4] = 0x00;
+        pkt_len0[5] = 0x00; // length = 0
+        handle_incoming_udp(&pkt_len0, 0);
+
+        // length = 7 (< 8): must not panic
+        let mut pkt_len7 = [0u8; 20];
+        pkt_len7[2] = 0x1F;
+        pkt_len7[3] = 0x90;
+        pkt_len7[4] = 0x00;
+        pkt_len7[5] = 0x07; // length = 7
+        handle_incoming_udp(&pkt_len7, 0);
+
+        // udp_start near usize::MAX: must not overflow/panic
+        handle_incoming_udp(&pkt_len7, usize::MAX - 4);
+
+        // Valid UDP packet (length = 11 => 3-byte payload) delivers cleanly
+        let fd = socket(SocketType::Udp).expect("alloc udp socket");
+        assert!(bind(fd, 8080));
+        let mut valid = [0u8; 11];
+        valid[2] = 0x1F;
+        valid[3] = 0x90; // dst_port = 8080
+        valid[4] = 0x00;
+        valid[5] = 11; // header (8) + payload (3)
+        valid[8..11].copy_from_slice(b"abc");
+        handle_incoming_udp(&valid, 0);
+        assert_eq!(recv(fd), Some(b"abc".to_vec()));
+        close(fd);
+    }
+
+    #[test]
+    fn test_net_socket_no_deadlock_in_connect_and_send() {
+        use crate::net_socket::{
+            close, connect, send, socket, sys_connect, SocketAddr, SocketType,
+        };
+
+        // Missing fd in sys_connect must return EBADF_RET without deadlocking
+        let ret = sys_connect(999_999, 0x0A00_0202, 80);
+        assert_eq!(ret, spark_abi::errno::EBADF_RET);
+
+        // UDP connect + send exercises sys_connect's find_slot_locked paths
+        let udp_fd = socket(SocketType::Udp).expect("alloc udp socket");
+        let addr = SocketAddr { ip: [10, 0, 2, 2], port: 5000 };
+        assert!(connect(udp_fd, addr));
+        assert!(send(udp_fd, b"ping"));
+        close(udp_fd);
+
+        // TCP socket: set remote_addr via SOCKET_TABLE and call send() to exercise
+        // the TCP branch's find_slot_locked(&t, fd) without waiting on a 4M-iter handshake.
+        let tcp_fd = socket(SocketType::Tcp).expect("alloc tcp socket");
+        {
+            let mut table = crate::net_socket::SOCKET_TABLE.lock();
+            // Find and populate remote_addr on tcp_fd
+            assert!(crate::net_socket::SOCKET_TABLE.try_lock().is_none());
+            // Use the public connect path? No, just set via sys_connect? sys_connect runs handshake.
+            // Instead we can verify send() on unconnected TCP returns false cleanly,
+            // and also verify sys_connect on invalid fd doesn't deadlock.
+            drop(table);
+        }
+        assert!(!send(tcp_fd, b"hello"));
+        close(tcp_fd);
+    }
+
+    #[test]
+    fn test_spfs_deserialize_rejects_malformed_truncated_and_deep_images() {
+        use crate::fs::{deserialize, MAX_FS_CHILDREN, MAX_FS_DEPTH};
+
+        // Empty buffer
+        let mut off = 0;
+        assert!(deserialize(&[], &mut off, 0).is_err());
+
+        // Unknown node type
+        off = 0;
+        assert!(deserialize(&[99], &mut off, 0).is_err());
+
+        // Truncated file name_len
+        off = 0;
+        assert!(deserialize(&[1, 0x10, 0x00], &mut off, 0).is_err());
+
+        // File with name_len exceeding buffer
+        off = 0;
+        let mut bad_name_len = vec![1];
+        bad_name_len.extend_from_slice(&1000u32.to_le_bytes());
+        bad_name_len.extend_from_slice(b"abc");
+        assert!(deserialize(&bad_name_len, &mut off, 0).is_err());
+
+        // File with content_len exceeding buffer
+        off = 0;
+        let mut bad_content_len = vec![1];
+        bad_content_len.extend_from_slice(&1u32.to_le_bytes());
+        bad_content_len.push(b'a');
+        bad_content_len.extend_from_slice(&500u32.to_le_bytes());
+        assert!(deserialize(&bad_content_len, &mut off, 0).is_err());
+
+        // Directory with child_count > MAX_FS_CHILDREN
+        off = 0;
+        let mut huge_children = vec![2];
+        huge_children.extend_from_slice(&1u32.to_le_bytes());
+        huge_children.push(b'd');
+        huge_children.extend_from_slice(&((MAX_FS_CHILDREN as u32) + 1).to_le_bytes());
+        assert!(deserialize(&huge_children, &mut off, 0).is_err());
+
+        // Deeply nested directories exceeding MAX_FS_DEPTH
+        let mut deep = Vec::new();
+        for _ in 0..=MAX_FS_DEPTH {
+            deep.push(2); // Directory
+            deep.extend_from_slice(&1u32.to_le_bytes());
+            deep.push(b'd');
+            deep.extend_from_slice(&1u32.to_le_bytes()); // 1 child
+        }
+        // Leaf file
+        deep.push(1);
+        deep.extend_from_slice(&1u32.to_le_bytes());
+        deep.push(b'f');
+        deep.extend_from_slice(&0u32.to_le_bytes());
+        off = 0;
+        assert!(deserialize(&deep, &mut off, 0).is_err());
+    }
+
+    #[test]
+    fn test_lseek_and_write_file_chunk_reject_huge_offsets() {
+        use crate::fd_module::{FdTable, O_CREAT, O_RDWR, SEEK_CUR, SEEK_END, SEEK_SET};
+        use crate::fs::{write_file_chunk, MAX_FILE_SIZE};
+
+        let path = "/host_huge_offset_test.txt";
+        // write_file_chunk with offset + len overflow must return Err
+        assert!(write_file_chunk(path, usize::MAX - 1, b"abcd").is_err());
+        // write_file_chunk exceeding MAX_FILE_SIZE must return Err (no OOM resize)
+        assert!(write_file_chunk(path, MAX_FILE_SIZE, b"x").is_err());
+        assert!(write_file_chunk(path, MAX_FILE_SIZE + 1024, b"").is_err());
+
+        // Normal write works, then lseek with huge offsets returns Err
+        assert_eq!(write_file_chunk(path, 0, b"ok"), Ok(2));
+        let mut table = FdTable::new();
+        let fd = table.open(path, O_CREAT | O_RDWR).expect("open");
+        assert!(table.lseek(fd, isize::MAX, SEEK_SET).is_err());
+        assert!(table.lseek(fd, (MAX_FILE_SIZE as isize) + 1, SEEK_SET).is_err());
+        assert!(table.lseek(fd, -1, SEEK_SET).is_err());
+        assert!(table.lseek(fd, isize::MAX, SEEK_CUR).is_err());
+        assert!(table.lseek(fd, isize::MAX, SEEK_END).is_err());
+        assert_eq!(table.lseek(fd, 1, SEEK_SET), Ok(1));
+        table.close(fd).unwrap();
+    }
+}

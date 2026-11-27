@@ -83,6 +83,7 @@ fn find_slot_locked(table: &SocketTable, fd: usize) -> Option<usize> {
 }
 
 /// Locate a socket slot by fd. Returns its index, if any.
+#[allow(dead_code)]
 fn find_slot(fd: usize) -> Option<usize> {
     let table = SOCKET_TABLE.lock();
     find_slot_locked(&table, fd)
@@ -184,7 +185,7 @@ fn pump_rx(max_frames: usize) {
 fn tcp_handshake(fd: usize) -> bool {
     let (local_port, remote, iscn) = {
         let table = SOCKET_TABLE.lock();
-        match find_slot(fd).and_then(|i| table.sockets[i].as_ref()) {
+        match find_slot_locked(&table, fd).and_then(|i| table.sockets[i].as_ref()) {
             Some(s) => (s.local_port, s.remote_addr.unwrap_or(SocketAddr { ip: [0; 4], port: 0 }), s.tcp_seq),
             None => return false,
         }
@@ -196,7 +197,7 @@ fn tcp_handshake(fd: usize) -> bool {
     // Kick off the handshake: mark SYN_SENT and send our SYN.
     {
         let mut table = SOCKET_TABLE.lock();
-        if let Some(i) = find_slot(fd) {
+        if let Some(i) = find_slot_locked(&table, fd) {
             if let Some(sock) = &mut table.sockets[i] {
                 sock.state = SocketState::SynSent;
                 sock.tcp_seq = iscn;
@@ -212,7 +213,7 @@ fn tcp_handshake(fd: usize) -> bool {
         pump_rx(32);
         let established = {
             let table = SOCKET_TABLE.lock();
-            match find_slot(fd).and_then(|i| table.sockets[i].as_ref()) {
+            match find_slot_locked(&table, fd).and_then(|i| table.sockets[i].as_ref()) {
                 Some(s) => s.state == SocketState::Connected,
                 None => return false,
             }
@@ -298,7 +299,7 @@ pub fn sys_connect(fd: u64, ip_packed: u64, port: u64) -> u64 {
 
     let is_tcp = {
         let table = SOCKET_TABLE.lock();
-        match find_slot(fd as usize).and_then(|i| table.sockets[i].as_ref()) {
+        match find_slot_locked(&table, fd as usize).and_then(|i| table.sockets[i].as_ref()) {
             Some(s) => s.sock_type == SocketType::Tcp,
             None => return spark_abi::errno::EBADF_RET,
         }
@@ -307,7 +308,7 @@ pub fn sys_connect(fd: u64, ip_packed: u64, port: u64) -> u64 {
     // Set local port + remote address + handshake seq before sending.
     let local_port = {
         let mut table = SOCKET_TABLE.lock();
-        let need_port = match find_slot(fd as usize).and_then(|i| table.sockets[i].as_ref()) {
+        let need_port = match find_slot_locked(&table, fd as usize).and_then(|i| table.sockets[i].as_ref()) {
             Some(s) => s.local_port == 0,
             None => return spark_abi::errno::EBADF_RET,
         };
@@ -315,12 +316,12 @@ pub fn sys_connect(fd: u64, ip_packed: u64, port: u64) -> u64 {
         let lp = if need_port {
             table.allocate_port()
         } else {
-            match find_slot(fd as usize).and_then(|i| table.sockets[i].as_ref()) {
+            match find_slot_locked(&table, fd as usize).and_then(|i| table.sockets[i].as_ref()) {
                 Some(s) => s.local_port,
                 None => return spark_abi::errno::EBADF_RET,
             }
         };
-        if let Some(i) = find_slot(fd as usize) {
+        if let Some(i) = find_slot_locked(&table, fd as usize) {
             let sock = table.sockets[i].as_mut().unwrap();
             sock.local_port = lp;
             sock.remote_addr = Some(addr);
@@ -475,7 +476,7 @@ pub fn send(fd: usize, data: &[u8]) -> bool {
                     // Send on an established connection using current seq/ack.
                     let (seq, ack) = {
                         let t = SOCKET_TABLE.lock();
-                        match find_slot(fd).and_then(|i| t.sockets[i].as_ref()) {
+                        match find_slot_locked(&t, fd).and_then(|i| t.sockets[i].as_ref()) {
                             Some(s) => (s.tcp_seq, s.tcp_ack),
                             None => return false,
                         }
@@ -558,17 +559,26 @@ pub fn handle_incoming_packet(packet: &[u8]) {
     }
 }
 
-fn handle_incoming_udp(packet: &[u8], udp_start: usize) {
-    if packet.len() < udp_start + 8 {
+pub fn handle_incoming_udp(packet: &[u8], udp_start: usize) {
+    let Some(payload_start) = udp_start.checked_add(8) else {
+        return;
+    };
+    if packet.len() < payload_start {
         return;
     }
     let src_port = ((packet[udp_start] as u16) << 8) | packet[udp_start + 1] as u16;
     let dest_port = ((packet[udp_start + 2] as u16) << 8) | packet[udp_start + 3] as u16;
     let length = ((packet[udp_start + 4] as u16) << 8) | packet[udp_start + 5] as u16;
-    if packet.len() < udp_start + length as usize {
+    if length < 8 {
         return;
     }
-    let payload = &packet[udp_start + 8..udp_start + length as usize];
+    let Some(udp_end) = udp_start.checked_add(length as usize) else {
+        return;
+    };
+    if packet.len() < udp_end {
+        return;
+    }
+    let payload = &packet[payload_start..udp_end];
     let _ = src_port;
     deliver_packet_to_socket(SocketType::Udp, dest_port, payload);
 }

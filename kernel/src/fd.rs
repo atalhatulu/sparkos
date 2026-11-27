@@ -75,16 +75,22 @@ fn compute_seek_offset(
     offset: isize,
     whence: u32,
 ) -> Result<usize, &'static str> {
+    let cur_isize = isize::try_from(cur_offset).map_err(|_| "Invalid offset")?;
+    let len_isize = isize::try_from(content_len).map_err(|_| "Invalid offset")?;
     let new_offset = match whence {
         SEEK_SET => offset,
-        SEEK_CUR => (cur_offset as isize).checked_add(offset).ok_or("Invalid offset")?,
-        SEEK_END => (content_len as isize).checked_add(offset).ok_or("Invalid offset")?,
+        SEEK_CUR => cur_isize.checked_add(offset).ok_or("Invalid offset")?,
+        SEEK_END => len_isize.checked_add(offset).ok_or("Invalid offset")?,
         _ => return Err("Invalid whence"),
     };
     if new_offset < 0 {
         return Err("Invalid offset");
     }
-    Ok(new_offset as usize)
+    let new_usize = new_offset as usize;
+    if new_usize > fs::MAX_FILE_SIZE {
+        return Err("Offset exceeds max file size");
+    }
+    Ok(new_usize)
 }
 
 pub struct FdTable {
