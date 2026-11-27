@@ -121,9 +121,13 @@ extern "x86-interrupt" fn reschedule_ipi_handler(stack_frame: InterruptStackFram
     sanitize_flags_on_entry();
     crate::smp::handle_reschedule_ipi();
     crate::smp::lapic_eoi();
-    if stack_frame.code_segment.rpl() == PrivilegeLevel::Ring3
-        || (crate::smp::current_cpu_id() >= 1 && crate::sync::irq_locks_held() == 0)
-    {
+    if stack_frame.code_segment.rpl() == PrivilegeLevel::Ring3 {
+        if crate::task::process::check_fatal_signal_for_current().is_some() {
+            x86_64::instructions::interrupts::enable();
+            crate::task::process::exit_current();
+        }
+        crate::task::process::ap_reschedule_from_ipi();
+    } else if crate::smp::current_cpu_id() >= 1 && crate::sync::irq_locks_held() == 0 {
         crate::task::process::ap_reschedule_from_ipi();
     }
 }
@@ -370,6 +374,9 @@ extern "C" fn syscall_entry() {
         "mov rdi, rax", // num  -> rdi (C arg1)
         
         "call syscall_handler_inner",
+        "mov rdi, rbp",
+        "mov rsi, rax",
+        "call deliver_pending_signal_syscall",
         "add rsp, 8",
         "pop r11",
         "pop r10",
@@ -402,6 +409,45 @@ extern "C" fn syscall_handler_inner(num: u64, arg1: u64, arg2: u64, arg3: u64, a
         crate::task::process::schedule();
     }
     ret
+}
+
+#[no_mangle]
+extern "C" fn deliver_pending_signal_syscall(rbp: *mut u64, sys_ret: u64) -> u64 {
+    let cs = unsafe { *rbp.offset(2) };
+    if (cs & 3) != 3 {
+        return sys_ret;
+    }
+
+    match crate::task::process::take_pending_signal_for_current() {
+        crate::task::process::PendingSignalAction::None => sys_ret,
+        crate::task::process::PendingSignalAction::Terminate(_code) => {
+            x86_64::instructions::interrupts::enable();
+            crate::task::process::exit_current();
+        }
+        crate::task::process::PendingSignalAction::InvokeHandler { sig, handler_rip } => {
+            if handler_rip < 0x1000 || handler_rip >= 0x0000_8000_0000_0000 {
+                x86_64::instructions::interrupts::enable();
+                crate::task::process::exit_current();
+            }
+            let user_rip = unsafe { *rbp.offset(1) };
+            let user_rsp = unsafe { *rbp.offset(4) };
+            let Some(new_rsp) = (user_rsp & !0xFu64).checked_sub(8) else {
+                x86_64::instructions::interrupts::enable();
+                crate::task::process::exit_current();
+            };
+            if crate::sec_mem::copy_to_user(new_rsp, &user_rip.to_le_bytes()).is_err() {
+                x86_64::instructions::interrupts::enable();
+                crate::task::process::exit_current();
+            }
+            unsafe {
+                *rbp.offset(1) = handler_rip;
+                *rbp.offset(4) = new_rsp;
+                // Saved RDI sits 9 qwords below RBP in syscall_entry's push sequence.
+                *rbp.offset(-9) = sig as u64;
+            }
+            sys_ret
+        }
+    }
 }
 
 // ========== Page fault ==========
@@ -532,7 +578,7 @@ extern "x86-interrupt" fn page_fault_handler(
 
 static TICK: AtomicU64 = AtomicU64::new(0);
 
-extern "x86-interrupt" fn timer_handler(_stack: InterruptStackFrame) {
+extern "x86-interrupt" fn timer_handler(stack: InterruptStackFrame) {
     sanitize_flags_on_entry();
     let current_tick = TICK.fetch_add(1, Ordering::Relaxed) + 1;
 
@@ -554,6 +600,13 @@ extern "x86-interrupt" fn timer_handler(_stack: InterruptStackFrame) {
     // EOI, bağlam değiştirme (switch_context) öncesinde PIC donanımına iletilmelidir,
     // aksi halde geçiş yapılan iş parçacığı/idle döngüsü boyunca donanımsal IRQ 0 bloke kalır.
     crate::task::process::timer_tick();
+
+    if stack.code_segment.rpl() == PrivilegeLevel::Ring3
+        && crate::task::process::check_fatal_signal_for_current().is_some()
+    {
+        x86_64::instructions::interrupts::enable();
+        crate::task::process::exit_current();
+    }
 }
 
 pub fn get_tick() -> u64 {

@@ -1,7 +1,39 @@
+use core::alloc::{GlobalAlloc, Layout};
 use linked_list_allocator::LockedHeap;
 
+/// IRQ-safe global allocator wrapper. Disables local CPU interrupts while
+/// holding the inner `LockedHeap` spinlock so a timer IRQ or reschedule IPI
+/// can never preempt a CPU inside `alloc`/`dealloc`/`realloc` and deadlock.
+struct IrqSafeHeap(LockedHeap);
+
+impl IrqSafeHeap {
+    const fn empty() -> Self {
+        Self(LockedHeap::empty())
+    }
+}
+
+unsafe impl GlobalAlloc for IrqSafeHeap {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        x86_64::instructions::interrupts::without_interrupts(|| self.0.alloc(layout))
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        x86_64::instructions::interrupts::without_interrupts(|| self.0.dealloc(ptr, layout))
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        x86_64::instructions::interrupts::without_interrupts(|| self.0.alloc_zeroed(layout))
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            self.0.realloc(ptr, layout, new_size)
+        })
+    }
+}
+
 #[global_allocator]
-static ALLOCATOR: LockedHeap = LockedHeap::empty();
+static ALLOCATOR: IrqSafeHeap = IrqSafeHeap::empty();
 
 pub static KERNEL_HEAP_RANGE: spin::Mutex<(u64, u64)> = spin::Mutex::new((0, 0));
 
@@ -29,14 +61,14 @@ pub fn init_heap(phys_mem_offset: u64, memory_map: &bootloader::bootinfo::Memory
 
     *KERNEL_HEAP_RANGE.lock() = (phys_start, phys_start + heap_size as u64);
 
-    unsafe {
-        ALLOCATOR.lock().init(virt_start as *mut u8, heap_size);
-    }
+    x86_64::instructions::interrupts::without_interrupts(|| unsafe {
+        ALLOCATOR.0.lock().init(virt_start as *mut u8, heap_size);
+    });
 
     crate::serial_println!("[OK] Modern Memory Allocator Init: {:#x} - {:#x} ({} MB)",
         virt_start, virt_start + heap_size, heap_size / 1024 / 1024);
 }
 
 pub fn heap_used_kb() -> usize {
-    ALLOCATOR.lock().used() / 1024
+    x86_64::instructions::interrupts::without_interrupts(|| ALLOCATOR.0.lock().used() / 1024)
 }

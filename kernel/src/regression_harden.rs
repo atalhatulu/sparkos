@@ -681,6 +681,208 @@ fn test_socket_fd_base_and_close() {
     );
 }
 
+fn spawn_raw_ring3_loop(name: &str, code: &[u8], runnable: bool) -> u64 {
+    let cr3 = memory::clone_active_cr3().expect("clone_active_cr3 for ring3 signal test");
+    let code_va = memory::USER_ADDR_BASE;
+    let stack_base = memory::USER_STACK_TOP - 4096;
+    // Code page must be non-writable so NX is NOT set (W^X).
+    memory::map_user_page_in_cr3(cr3, code_va, false).expect("map ring3 code page");
+    memory::map_user_page_in_cr3(cr3, stack_base, true).expect("map ring3 stack page");
+    memory::write_user_region_in_cr3(cr3, code_va, code, code.len() as u64);
+    if !runnable {
+        process::set_preemption_enabled(false);
+    }
+    let pid = process::create_user_process(
+        name,
+        code_va,
+        memory::USER_STACK_TOP,
+        cr3,
+        crate::gdt::GDT.1.user_code_selector.0,
+        crate::gdt::GDT.1.user_data_selector.0,
+    );
+    if !runnable {
+        process::remove_process_from_ready(pid);
+        process::set_preemption_enabled(true);
+    }
+    pid
+}
+
+static SIGKILL_TARGET_PID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SIGTERM_TARGET_PID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+extern "C" fn kill_target_after_delay() {
+    process::sleep_ms(15);
+    let pid = SIGKILL_TARGET_PID.load(core::sync::atomic::Ordering::Acquire);
+    let _ = process::send_signal(pid, process::SIGKILL);
+    process::exit_current();
+}
+
+extern "C" fn term_target_after_delay() {
+    process::sleep_ms(15);
+    let pid = SIGTERM_TARGET_PID.load(core::sync::atomic::Ordering::Acquire);
+    let _ = process::send_signal(pid, process::SIGTERM);
+    process::exit_current();
+}
+
+fn test_sigkill_reclaims_frames_and_wakes_waitpid() {
+    let baseline = memory::get_memory_stats().0;
+
+    // 1. SIGKILL on an offline/non-running Ring-3 process (Blocked/Ready)
+    let pid_offline = spawn_raw_ring3_loop("harden-sigkill-off", &[0xEB, 0xFE], false); // jmp $
+    process::send_signal(pid_offline, process::SIGKILL).expect("SIGKILL offline process");
+    let status_off = process::waitpid(pid_offline).expect("waitpid offline SIGKILL");
+    assert_eq!(status_off, 128 + process::SIGKILL as u64);
+    assert_eq!(
+        memory::get_memory_stats().0,
+        baseline,
+        "offline SIGKILL leaked user_cr3/frames"
+    );
+
+    // 2. SIGKILL on a running Ring-3 process (wakes waitpid + reclaims all frames)
+    let pid_live = spawn_raw_ring3_loop("harden-sigkill-live", &[0xEB, 0xFE], true); // jmp $
+    SIGKILL_TARGET_PID.store(pid_live, core::sync::atomic::Ordering::Release);
+    let killer = process::create_kernel_process("harden-sigkill-helper", kill_target_after_delay);
+    let status_live = process::waitpid(pid_live).expect("waitpid live SIGKILL");
+    assert_eq!(status_live, 128 + process::SIGKILL as u64);
+    let _ = process::waitpid(killer);
+    assert_eq!(
+        memory::get_memory_stats().0,
+        baseline,
+        "live SIGKILL leaked user_cr3/frames"
+    );
+
+    serial_println!("[REGRESSION] PASS Harden SIGKILL reclaims 100% frames and wakes waitpid");
+}
+
+fn test_sigcont_does_not_corrupt_blocked_process() {
+    let baseline = memory::get_memory_stats().0;
+    let pid = spawn_raw_ring3_loop("harden-sigcont-blk", &[0xEB, 0xFE], false);
+
+    // Put process into Blocked state with Sleep reason (not Stopped).
+    {
+        let mut s = process::SCHEDULER.lock();
+        if let Some(p) = s.get_process_mut(pid) {
+            p.state = process::ProcessState::Blocked;
+            p.block_reason = Some(process::BlockReason::Sleep(u64::MAX));
+        }
+    }
+
+    process::send_signal(pid, process::SIGCONT).expect("SIGCONT on Blocked process");
+
+    {
+        let s = process::SCHEDULER.lock();
+        let p = s.get_process(pid).expect("process must still exist");
+        assert_eq!(
+            p.state,
+            process::ProcessState::Blocked,
+            "SIGCONT must NOT resume a Blocked process"
+        );
+        assert_eq!(
+            p.block_reason,
+            Some(process::BlockReason::Sleep(u64::MAX)),
+            "SIGCONT must NOT clear block_reason of a Blocked process"
+        );
+    }
+
+    // Verify SIGSTOP -> Stopped, then SIGCONT -> Ready works properly.
+    process::send_signal(pid, process::SIGSTOP).expect("SIGSTOP");
+    {
+        let s = process::SCHEDULER.lock();
+        let p = s.get_process(pid).expect("process must exist");
+        assert_eq!(p.state, process::ProcessState::Stopped);
+    }
+    process::send_signal(pid, process::SIGCONT).expect("SIGCONT on Stopped process");
+    {
+        let s = process::SCHEDULER.lock();
+        let p = s.get_process(pid).expect("process must exist");
+        assert_eq!(p.state, process::ProcessState::Ready);
+    }
+
+    process::send_signal(pid, process::SIGKILL).expect("cleanup SIGKILL");
+    assert_eq!(
+        process::waitpid(pid).expect("waitpid sigcont test"),
+        128 + process::SIGKILL as u64
+    );
+    assert_eq!(memory::get_memory_stats().0, baseline);
+    serial_println!("[REGRESSION] PASS Harden SIGCONT preserves Blocked and resumes Stopped");
+}
+
+fn test_sigaction_and_sigterm_ring3_delivery() {
+    let baseline = memory::get_memory_stats().0;
+
+    // 1. Default SIGTERM without handler terminates with 128 + SIGTERM (143).
+    let pid_dfl = spawn_raw_ring3_loop("harden-sigterm-dfl", &[0xEB, 0xFE], true); // jmp $
+    SIGTERM_TARGET_PID.store(pid_dfl, core::sync::atomic::Ordering::Release);
+    let helper_dfl = process::create_kernel_process("harden-sigterm-h1", term_target_after_delay);
+    let status_dfl = process::waitpid(pid_dfl).expect("waitpid default SIGTERM");
+    assert_eq!(status_dfl, 128 + process::SIGTERM as u64);
+    let _ = process::waitpid(helper_dfl);
+    assert_eq!(memory::get_memory_stats().0, baseline);
+
+    // 2. SYS_SIGACTION + send_signal(pid, SIGTERM) invokes Ring-3 handler with sig in RDI.
+    let handler_va = memory::USER_ADDR_BASE + 0x100;
+    let cr3 = memory::clone_active_cr3().expect("clone_active_cr3 for sigaction test");
+    let code_va = memory::USER_ADDR_BASE;
+    let stack_base = memory::USER_STACK_TOP - 4096;
+    // Code page must be non-writable so NX is NOT set (W^X).
+    memory::map_user_page_in_cr3(cr3, code_va, false).expect("map sigaction code");
+    memory::map_user_page_in_cr3(cr3, stack_base, true).expect("map sigaction stack");
+
+    // main:
+    //   mov eax, 45 (SYS_SIGACTION)
+    //   mov edi, 15 (SIGTERM)
+    //   movabs rsi, handler_va
+    //   int 0x80
+    // loop:
+    //   mov eax, 9 (SYS_YIELD)
+    //   int 0x80
+    //   jmp short loop
+    let mut main_code = [0u8; 31];
+    main_code[0..5].copy_from_slice(&[0xB8, 45, 0, 0, 0]);
+    main_code[5..10].copy_from_slice(&[0xBF, 15, 0, 0, 0]);
+    main_code[10..12].copy_from_slice(&[0x48, 0xBE]);
+    main_code[12..20].copy_from_slice(&handler_va.to_le_bytes());
+    main_code[20..22].copy_from_slice(&[0xCD, 0x80]);
+    main_code[22..27].copy_from_slice(&[0xB8, 9, 0, 0, 0]);
+    main_code[27..29].copy_from_slice(&[0xCD, 0x80]);
+    main_code[29..31].copy_from_slice(&[0xEB, 0xF7]);
+    memory::write_user_region_in_cr3(cr3, code_va, &main_code, main_code.len() as u64);
+
+    // handler(sig in rdi):
+    //   add rdi, 100
+    //   mov eax, 1 (SYS_EXIT)
+    //   int 0x80
+    //   jmp $
+    let handler_code: [u8; 13] = [
+        0x48, 0x83, 0xC7, 100, // add rdi, 100
+        0xB8, 1, 0, 0, 0,      // mov eax, 1
+        0xCD, 0x80,            // int 0x80
+        0xEB, 0xFE,            // jmp $
+    ];
+    memory::write_user_region_in_cr3(cr3, handler_va, &handler_code, handler_code.len() as u64);
+
+    let pid_hdl = process::create_user_process(
+        "harden-sigaction",
+        code_va,
+        memory::USER_STACK_TOP,
+        cr3,
+        crate::gdt::GDT.1.user_code_selector.0,
+        crate::gdt::GDT.1.user_data_selector.0,
+    );
+    SIGTERM_TARGET_PID.store(pid_hdl, core::sync::atomic::Ordering::Release);
+    let helper_hdl = process::create_kernel_process("harden-sigterm-h2", term_target_after_delay);
+    let status_hdl = process::waitpid(pid_hdl).expect("waitpid sigaction handler");
+    assert_eq!(
+        status_hdl,
+        100 + process::SIGTERM as u64,
+        "Ring-3 signal handler must run with sig=15 in RDI and exit with 115"
+    );
+    let _ = process::waitpid(helper_hdl);
+    assert_eq!(memory::get_memory_stats().0, baseline);
+
+    serial_println!("[REGRESSION] PASS Harden SYS_SIGACTION + SIGTERM Ring-3 handler delivery");
+}
+
 pub fn run() {
     test_caller_identity_and_dispatchers();
     test_sec_mem_page_end_cstr_and_negative_paths();
@@ -690,4 +892,7 @@ pub fn run() {
     test_per_process_fd_isolation_and_lseek();
     test_abi_affinity_caperror_and_waitpid_encoding();
     test_socket_fd_base_and_close();
+    test_sigkill_reclaims_frames_and_wakes_waitpid();
+    test_sigcont_does_not_corrupt_blocked_process();
+    test_sigaction_and_sigterm_ring3_delivery();
 }
