@@ -30,21 +30,22 @@
 
 ---
 
-## 2. Active Technical Debt & Remaining v2.0 Items (Monitored as of `1f98366`)
+## 2. Resolved v2.0 Items & Remaining Experimental Scope (`e779ff1`)
 
-- **Userspace migration:** compositor and built-in app logic still run in Ring 0. Ring-3 process records do not establish app isolation by themselves.
+### Resolved in v2.0 (Faz A–C & `audit-fix-v2`, `e779ff1`)
+- **Per-process FD table (`PROCESS_FD_TABLES` + `SOCKET_FD_BASE`):** **RESOLVED.** Replaced global `FD_TABLE` with per-process `PROCESS_FD_TABLES` (`kernel/src/fd.rs:208`, `IrqMutex<BTreeMap<u64, FdTable>>`) cleaned up on `exit_current`, and separated socket descriptors via `SOCKET_FD_BASE = 1024` (`kernel/src/net_socket.rs:46`).
+- **`task/process.rs` modularization & dead code cleanup:** **RESOLVED.** Split into `kernel/src/task/process/{mod,scheduler,lifecycle,signals,wait_queue,stress}.rs` and removed dead machine-code demo helpers.
+- **Unused Cargo features (`legacy-net`, `legacy-fs-inkernel`):** **RESOLVED.** Removed from `kernel/Cargo.toml` (only active `legacy-desktop` remains).
+- **`SYS_WAITPID`, `SYS_GETAFFINITY`, and `CapError::to_errno_ret()`:** **RESOLVED.** `SYS_WAITPID` masks exit codes with `0x7FFF_FFFF` to avoid negative errno collisions; `SYS_GETAFFINITY` uses `AFFINITY_ANY = u32::MAX as u64` (`spark-abi/src/lib.rs:34`); `CapError::to_errno_ret()` provides signed `-errno as u64` returns (`spark-abi/src/lib.rs:116`).
+- **Hardware SMAP (`stac`/`clac`):** **RESOLVED.** `init_cpu_security` enables `CR4.SMAP` (`kernel/src/memory.rs:938-951`); user accesses go through `SmapGuard` and `copy_from_user` / `copy_from_user_vec` / `copy_to_user` (`kernel/src/sec_mem.rs`), and `user::map_user_image` writes via `PHYS_OFFSET`.
+- **Full SMP B1–B4:** **RESOLVED.** AP LAPIC/IPI initialization, lockless IPI handlers (`0xFD` TLB shootdown + `DEFERRED_TLB_SHOOTDOWN`, `0xFC` reschedule), and per-CPU AP scheduling & preemption are active (`kernel/src/smp.rs`, `kernel/src/task/process/scheduler.rs`).
+
+### Remaining Experimental Scope
+- **Userspace migration:** compositor (`wm.rs`, `surface.rs`) and built-in desktop app logic still run in Ring 0 (`legacy-desktop` feature, tracked via 20 allowed reverse dependencies in `docs/ALLOWED_VIOLATIONS.md`).
 - **Scheduling:** `SYS_YIELD` triggers cooperative/preemptive rescheduling via `schedule()`; `WM` and `VFS` use `SleepMutex` with `IF=1` assertions.
-- **Fork:** `SYS_FORK` returns `ENOSYS` (-38) by architectural decision; SparkOS explicitly follows spawn/capability-oriented process model (`kernel/src/task/process.rs`). Legacy fork semantics will not be added to kernel core.
-- **Global FD table (`FD_TABLE`):** `FD_TABLE` in `kernel/src/fd.rs:126` is still a single global 256-slot `spin::Mutex<FdTable>` (fds `0..=2` are reserved for stdio, and `sys_open` closes the fd on capability registration failure, but per-process FD tables are deferred to v2.0).
-- **`SYS_WAITPID` return encoding:** `SYS_WAITPID` (`kernel/src/syscall.rs:111`) returns raw `proc.exit_code` alongside negative errnos (`-EAGAIN`, `-ENOENT`), creating a known ambiguity if a child exits with those values (deferred to v2.0 to preserve `regression-hello` ABI compatibility).
-- **`SYS_GETAFFINITY` return encoding:** `SYS_GETAFFINITY` (`kernel/src/syscall.rs:260-266`) returns `u64::MAX` for "Any CPU" (`Some(None)`) rather than a distinct negative errno (`EPERM_RET` / sentinel). Documented in Audit-Fix (`1f98366`) as a known v2.0 ABI cleanup item.
-- **`CapError::to_errno()` positive errno convention:** `CapError::to_errno()` in `spark-abi/src/lib.rs:101-110` returns positive `u64` errno constants (`EINVAL`, `EACCES`, `ENOENT`, `ENOMEM`, `EAGAIN`, `EQUOTA`), whereas syscall handlers return negated `i64 as u64` (`EINVAL_RET`, etc.). Callers must negate or map explicitly; unify in v2.0.
-- **Unused Cargo features (`legacy-net`, `legacy-fs-inkernel`):** Both are listed in `kernel/Cargo.toml:7-10` (`default = ["legacy-desktop", "legacy-net", "legacy-fs-inkernel"]`), but `kernel/src` contains zero `cfg(feature = "legacy-net")` or `cfg(feature = "legacy-fs-inkernel")` gates; they currently gate nothing.
-- **`task/process.rs` modularization:** `kernel/src/task/process.rs` (3,933 lines) should be split into logical submodules (scheduler, process lifecycle, signals, ELF/exec) and dead machine-code demo helpers removed in v2.0.
-- **Full SMP B1–B4:** v1.0 targets single-core execution (Option A: APs park in `hlt` after Long Mode/TSS/SMEP verification). Full multi-core SMP scheduling (`ProcessSlot`, `IntrusiveRunQueue`, AP scheduler participation, multi-core TLB shootdown) is deferred to v2.0.
+- **Fork:** `SYS_FORK` returns `ENOSYS` (-38) by architectural decision; SparkOS explicitly follows a spawn/capability-oriented process model (`kernel/src/task/process/lifecycle.rs`). Legacy fork semantics will not be added to kernel core.
 - **ABI:** SDK exec/waitpid numbering reconciled with kernel (`spark-abi/src/lib.rs`: `SYS_FORK=14`, `SYS_EXEC=15`, `SYS_WAITPID=16`).
-- **Scope:** heap exhaustion, all driver/DMA ownership paths (`kernel/src/dma_region.rs`), SMAP (`stac`/`clac`), and physical hardware have not been comprehensively verified. See [hardening notes](docs/HARDENING.md) and [hardening status](docs/HARDENING_STATUS.md).
-- **Architectural Freeze:** "Freeze #5" refers to the baseline capability and memory architecture frozen prior to Faz 4 SMP multi-core development.
+- **Scope:** heap exhaustion across all kernel paths, all driver/DMA ownership paths (`kernel/src/dma_region.rs`), KASLR/ASLR, and bare-metal physical hardware have not been comprehensively verified. See [hardening notes](docs/HARDENING.md) and [hardening status](docs/HARDENING_STATUS.md).
 
 ---
 

@@ -1,9 +1,9 @@
 # SparkOS Onarım ve Tamamlama Planı
 
 **Başlangıç Commit:** `6407016` (`main`)  
-**Güncel Commit:** `1f98366` (`main`)  
-**Tarih:** 2026-11-26  
-**Durum:** Aşama 1, Aşama 2, Aşama 3 (Seçenek A) ve Güvenlik Denetimi Düzeltmeleri (Audit-Fix) tamamlandı ve doğrulandı
+**Güncel Commit:** `e779ff1` (`main`)  
+**Tarih:** 2026-11-27  
+**Durum:** Aşama 1–3, Faz A–C (v2.0) ve `auditor-v2` + `audit-fix-v2` (`e779ff1`) tamamlandı ve doğrulandı
 
 ## Tespit Edilen Canlı Kırılmalar ve Ek Kök Nedenler (Aşama 1'de Giderildi)
 1. `HEAD` (`6407016`) üzerinde `qemu_smoke.py --regression` ilk Ring-3 `sys_exit(0)` (`regression-hello`, pid 16) sırasında `exit_current()` içindeki `ProcessState::Exiting` + `timer_tick()` önleme yarışı nedeniyle zaman aşımına düşüyordu.
@@ -48,13 +48,23 @@
 
 ---
 
-## Aşama 4 — Modülerleştirme, Ölü Kod Temizliği ve Sürüm Hazırlığı (v2.0)
-- [ ] 3.933 satırlık `kernel/src/task/process.rs` dosyasının mantıksal alt modüllere ayrılması ve ölü makine-kodu demo fonksiyonlarının temizlenmesi
-- [ ] İşlevsiz `legacy-net` / `legacy-fs-inkernel` feature kapılarının ya gerçek ayrım haline getirilmesi ya temizlenmesi (`kernel/Cargo.toml` içinde `default = ["legacy-desktop", "legacy-net", "legacy-fs-inkernel"]` olarak tanımlıdırlar, ancak `kernel/src` içinde hiçbir `cfg(feature = "legacy-net")` veya `cfg(feature = "legacy-fs-inkernel")` kullanımı yoktur)
-- [ ] `FD_TABLE` (`kernel/src/fd.rs`) hâlâ süreç başına değil tekil küresel 256 yuvalı tablodur (`0..=2` stdio için ayrılmıştır); süreç başına FD tablosuna geçiş v2.0 kapsamındadır
-- [ ] `SYS_WAITPID` ham `proc.exit_code` değerini döndürdüğü için çıkış kodu ile negatif errno (`-ENOENT`, `-EAGAIN`) arasında olası çakışma mevcuttur; `SYS_GETAFFINITY` "Any CPU" için `u64::MAX` döndürür (`EPERM_RET` veya ayrı sentinel yerine) ve `CapError::to_errno()` pozitif errno döndürür
-- [ ] Seçenek B (tam çok çekirdekli SMP B1–B4) ve SMAP (`stac`/`clac`) tam entegrasyonu
-- [ ] Tüm belge ve test metriklerinin son kodla %100 eşitlenmesi
+## Aşama 4 — Faz A–C (v2.0) ve `auditor-v2` / `audit-fix-v2` (`e779ff1`)
+
+### Faz A — Modülerleştirme, Ölü Kod Temizliği, Süreç Başına FD ve ABI (`4a90813`, `a94a0c0`)
+- [x] **A.1 Süreç Modülerleştirme (`cabae68`):** `kernel/src/task/process.rs` mantıksal alt modüllere bölündü (`kernel/src/task/process/{mod,scheduler,lifecycle,signals,wait_queue,stress}.rs`) ve ölü makine-kodu demo yardımcıları temizlendi.
+- [x] **A.2 Ölü Feature Temizliği:** `kernel/Cargo.toml` içindeki işlevsiz `legacy-net` ve `legacy-fs-inkernel` feature kapıları kaldırıldı (yalnızca aktif `legacy-desktop` korundu).
+- [x] **A.3 Süreç Başına `FD_TABLE` (`de3aebf`, `902d7ea`):** Tekil küresel tablo yerine süreç başına `PROCESS_FD_TABLES` (`kernel/src/fd.rs`) izolasyonu kuruldu; `exit_current` içinde süreç FD temizliği ve `lseek` izolasyonu `regression_harden.rs` ile doğrulandı.
+- [x] **A.4 ABI Temizliği (`de3aebf`):** `SYS_WAITPID` dönüşü `0x7FFF_FFFF` ile 31-bit maskelendi, `SYS_GETAFFINITY` "Any CPU" için `AFFINITY_ANY = u32::MAX as u64` sabitini kullanır hale getirildi ve `CapError::to_errno_ret()` eklendi.
+
+### Faz B — Donanımsal SMAP ve Ring-3 Servis Çifti (`6673c59`, `162ea35`)
+- [x] **B.1 Donanımsal SMAP (`b63c125`):** `init_cpu_security` (`CR4.SMAP`), `SmapGuard` (`stac`/`clac`) ve `copy_from_user` / `copy_from_user_vec` / `copy_to_user` (`kernel/src/sec_mem.rs`) etkinleştirildi; tüm `validate_user_ptr` çağrı yerleri güvenli kopya yardımcılarına taşındı ve `-cpu max` altında `EFLAGS.AC == 0` doğrulandı.
+- [x] **B.2 Ring-3 IPC Yankı Çifti & Supervisor (`971ac7d`):** `sdk/examples/ipc_echo_server` (`fixtures/sdk_ipc_server.elf`) ve `sdk/examples/ipc_echo_client` (`fixtures/sdk_ipc_client.elf`) eklendi; iki süreçli Ring-3 IPC, capability zayıflatma ve `ServiceManager` çökme/yeniden başlatma döngüsü doğrulandı.
+
+### Faz C — Tam Çok Çekirdekli SMP B1–B4 (`f993a42`)
+- [x] **C.1–C.4 AP LAPIC/IPI, Kilitsiz TLB Shootdown & AP Önleme (`8c55417`):** AP LAPIC başlatma, `TLB_SHOOTDOWN_VECTOR` (`0xFD`) + `RESCHEDULE_IPI_VECTOR` (`0xFC`), kilitsiz IPI işleyicileri, `TLB_SHOOTDOWN_LOCK` + `IF=0` bağlamları için `DEFERRED_TLB_SHOOTDOWN`, `create_kernel_process_pinned` ve `ap_reschedule_from_ipi` ile AP CPU 1 zamanlama & önleme tamamlandı.
+
+### `auditor-v2` + `audit-fix-v2` (`8c99a0a`, `dcae4a3`, `e779ff1`)
+- [x] **v2.0 Denetim Bulguları (#1–#10, #12):** `SOCKET_FD_BASE = 1024` + cap close + errnos, `libspark` `sysapi`/`ErrorCode`, `iommu` temizliği ve IOTLB sıralaması, `check_deps.sh` `mem_object` kuralı, `user::map_user_image` `PHYS_OFFSET` yazımı, `handle_cow_fault` `NO_EXECUTE` + çerçeve temizliği ve `exit_current` `PENDING_EXIT_FINISH` tamamlandı; `tools/check_deps.sh` 20 kuralla 0 ihlal verdi.
 
 ---
 
@@ -72,13 +82,14 @@
 
 ---
 
-## Doğrulama Kayıtları (Aşama 2–3, `1f98366` itibarıyla)
+## Doğrulama Kayıtları (Faz A–C & `audit-fix-v2`, `e779ff1` itibarıyla)
 
 | Doğrulama Alanı | Komut / Araç | Kapsam ve Sonuç |
 |---|---|---|
-| **Mimari Bağımlılık Sınırı** | `./tools/check_deps.sh` | BAŞARILI (21 kural, 31 Grup A dosyası, 56 geçerli referans, 0 ihlal) |
-| **Konak Test Paketi** | `cd host-tests && cargo test -- --test-threads=1` | **917/917** test geçti |
-| **SDK Örnekleri (8/8)** | `cargo check` + `./tools/build_sdk_apps.sh` | `cat`, `echo`, `gui-demo`, `gui-showcase`, `hello`, `ipc_fs_slice`, `ls`, `terminal` (8/8) + `fixtures/sdk_hello.elf` & `fixtures/sdk_ipc_fs_slice.elf` |
-| **QEMU Regresyon (2-CPU & 1-CPU)** | `tools/qemu_smoke.py --regression` | **31/31** `[REGRESSION] PASS` (27 `regression.rs` + 4 `regression_harden.rs`) + `[REGRESSION] ALL PASS` |
+| **Mimari Bağımlılık Sınırı** | `./tools/check_deps.sh` | BAŞARILI (20 kural, 37 Grup A dosyası, 53 geçerli referans, 0 ihlal) |
+| **Konak Test Paketi** | `cd host-tests && cargo test -- --test-threads=1` | **919/919** test geçti |
+| **SDK Örnekleri (10/10)** | `cargo check` + `./tools/build_sdk_apps.sh` | `cat`, `echo`, `gui-demo`, `gui-showcase`, `hello`, `ipc_echo_client`, `ipc_echo_server`, `ipc_fs_slice`, `ls`, `terminal` (10/10) + `fixtures/{sdk_hello,sdk_ipc_fs_slice,sdk_ipc_server,sdk_ipc_client}.elf` |
+| **QEMU Regresyon (2-CPU & 1-CPU)** | `tools/qemu_smoke.py --regression` | **39/39** `[REGRESSION] PASS` (31 `regression.rs` + 8 `regression_harden.rs`) + `[REGRESSION] ALL PASS` |
+| **Donanımsal SMAP (`-cpu max`)** | `qemu-system-x86_64 -cpu max` + `regression_harden.rs` | `CR4.SMAP` etkin, `SmapGuard` (`stac`/`clac`), `copy_from_user_vec` ve çıkışta `EFLAGS.AC == 0` doğrulandı |
 | **Q35 + Intel VT-d (IOMMU)** | `qemu-system-x86_64 -M q35,kernel-irqchip=split -device intel-iommu` | Domain 1 SLPT map/lookup/unmap, OOM rollback ve yetkisiz DMA reddi doğrulandı |
 | **Deadlock-Stress & Masaüstü Denemesi** | `tools/qemu_desktop_trial.py` / deadlock-stress | Kilit sıralaması ihlali ve kilitlenme olmadan masaüstü kare sunumu doğrulandı |
