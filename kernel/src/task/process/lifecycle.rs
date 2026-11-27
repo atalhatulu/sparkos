@@ -366,6 +366,7 @@ pub fn exit_current() -> ! {
         }
         release_process_address_space(pid);
         crate::ipc::hangup_channel_for_pid(pid as u32);
+        crate::fd::cleanup_process_fds(pid);
         let mut caps = {
             let mut s = SCHEDULER.lock();
             s.table.get_mut(&pid).map(|p| core::mem::take(&mut p.cap_table)).unwrap_or_default()
