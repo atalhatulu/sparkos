@@ -1041,6 +1041,7 @@ fn sdk_userspace_slice_regression() {
     crate::serial_println!("[REGRESSION] PASS Ring-3 SDK hello.elf write/exit and address-space reclaim");
 
     let sdk_slice = include_bytes!("../../fixtures/sdk_ipc_fs_slice.elf");
+    let slots_before_slice = crate::cap::active_slot_count();
     let pid_slice = process::exec_elf_proc("regression-sdk-ipc-fs-slice", sdk_slice).unwrap();
     let status_slice = process::waitpid(pid_slice).unwrap();
     assert_eq!(
@@ -1051,7 +1052,12 @@ fn sdk_userspace_slice_regression() {
     assert!(x86_64::instructions::interrupts::are_enabled(), "waitpid left interrupts disabled");
     dispose(pid_slice);
     assert_eq!(memory::get_memory_stats().0, baseline, "sdk_ipc_fs_slice.elf leaked physical frames");
-    crate::serial_println!("[REGRESSION] PASS Ring-3 SDK ipc_fs_slice.elf IPC/FS/EFAULT/ENOSYS vertical slice");
+    assert_eq!(
+        crate::cap::active_slot_count(),
+        slots_before_slice,
+        "sdk_ipc_fs_slice.elf leaked CapSlots"
+    );
+    crate::serial_println!("[REGRESSION] PASS Ring-3 SDK ipc_fs_slice.elf IPC/FS/EFAULT/ENOSYS/CapTransfer vertical slice");
 }
 
 fn ring3_service_pair_ipc_and_supervisor_regression() {

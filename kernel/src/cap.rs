@@ -469,6 +469,15 @@ pub fn destroy_process_cspace(table: &mut alloc::vec::Vec<(u32, CapHandle)>) {
     table.clear();
 }
 
+/// Aktif (serbest olmayan) capability slot sayısını döndürür (sızıntı testleri için).
+pub fn active_slot_count() -> usize {
+    let state_guard = lock_state();
+    match state_guard.as_ref() {
+        Some(state) => state.slots.iter().filter(|s| !s.free).count(),
+        None => 0,
+    }
+}
+
 /// Pasif erişim kontrolü: capability `needed` rights'ı içeriyor mu ve hâlâ canlı mı?
 /// `deref`'ten farkı: refcount ARTTIRMAZ, CapAccess guard üretmez, object'i FREE
 /// ETMEZ. fd-capability gibi KALICI kaynaklar için kullanılır — "check" bir syscall

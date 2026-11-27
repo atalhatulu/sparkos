@@ -40,16 +40,13 @@ pub extern "C" fn _start() -> ! {
 
             // Simulate Click Event
             let click_event = libspark::event::InputEvent {
-                event_type: 4, // MouseDown
+                kind: libspark::event::EVENT_MOUSE_DOWN,
+                keycode: 0,
                 modifiers: 0,
-                key_code: 0,
-                mouse_button: 1,
-                wheel_delta: 0,
-                _reserved: [0; 3],
                 mouse_x: 100, // Inside button
                 mouse_y: 100,
-                timestamp: 100,
-                _padding: [0; 8],
+                buttons: 1,
+                timestamp_ms: 100,
             };
             if button.handle_event(&click_event) {
                 button.draw(&mut canvas);
@@ -58,16 +55,13 @@ pub extern "C" fn _start() -> ! {
             }
 
             let release_event = libspark::event::InputEvent {
-                event_type: 5, // MouseUp
+                kind: libspark::event::EVENT_MOUSE_UP,
+                keycode: 0,
                 modifiers: 0,
-                key_code: 0,
-                mouse_button: 1,
-                wheel_delta: 0,
-                _reserved: [0; 3],
                 mouse_x: 100,
                 mouse_y: 100,
-                timestamp: 200,
-                _padding: [0; 8],
+                buttons: 1,
+                timestamp_ms: 200,
             };
             if button.handle_event(&release_event) {
                 button.draw(&mut canvas);

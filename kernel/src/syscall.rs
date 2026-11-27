@@ -367,7 +367,12 @@ fn sys_ipc_send(ep_id: u64, buf_ptr: u64, len: u64, attach_slot: u64, mode_val: 
 /// Alınan IPC mesajını kullanıcı tamponuna kopyalar;
 /// - Payload her zaman kullanıcı tamponuna kopyalanır ve kopyalanan bayt sayısı (payload len) döndürülür.
 /// - Capability durumu ayrık olarak raporlanır (CAP_INV-7/11, Görev B):
-///   - Meşru (valid) ise: `out_cap_ptr`'ye (slot + gen, 8 bayt) yazılır; `out_status_ptr`'ye 0 (OK) yazılır.
+///   - Meşru (valid) ve `out_cap_ptr != 0` ise: alıcı sürecin `cap_table`'ında boş bir FD (>= 1000)
+///     ayrılır, `(fd, cap)` kaydedilir ve `out_cap_ptr`'ye `(fd, generation)` (8 bayt LE) yazılır;
+///     `out_status_ptr`'ye 0 (OK) yazılır. Böylece alıcı `fd` ile `sys_close`/`sys_map_dma`/`sys_ipc_send`
+///     çağırabilir ve süreç çıkışında `destroy_process_cspace` slotu geri kazanır.
+///   - Meşru (valid) ve `out_cap_ptr == 0` ise: `TransferMode::Transfer` ile üretilen yeni handle
+///     kapatılır (`MAX_CAP_SLOTS` sızıntısı önlenir); `out_status_ptr`'ye 0 yazılır.
 ///   - Mesaj kuyruktayken revoke edilmişse: `out_cap_ptr`'ye 0 yazılır; `out_status_ptr`'ye 1 (CAP_REVOKED) yazılır.
 ///     SESSİZ DROP YOKTUR: Revoke edilmiş capability taşıyan mesajda dahi payload veri kaybı olmadan teslim edilir.
 ///   - Geçersiz (invalid) ise: `out_cap_ptr`'ye 0 yazılır; `out_status_ptr`'ye 2 (CAP_INVALID) yazılır.
@@ -379,52 +384,89 @@ fn copy_ipc_msg_to_user(
     out_status_ptr: u64,
     max_len: u64,
 ) -> u64 {
-    let close_msg_cap = |cap_opt: Option<crate::cap::CapHandle>| {
-        if let Some(cap) = cap_opt {
-            let _ = crate::cap::close(cap);
+    let is_transfer = msg.transfer_mode == crate::ipc::TransferMode::Transfer;
+    let close_transferred_cap = |cap_opt: Option<crate::cap::CapHandle>| {
+        if is_transfer {
+            if let Some(cap) = cap_opt {
+                let _ = crate::cap::close(cap);
+            }
         }
     };
 
     if (out_cap_ptr != 0 && crate::sec_mem::check_user_write_range(out_cap_ptr, 8).is_err())
         || (out_status_ptr != 0 && crate::sec_mem::check_user_write_range(out_status_ptr, 4).is_err())
     {
-        close_msg_cap(msg.capability);
+        close_transferred_cap(msg.capability);
         return EFAULT;
     }
 
     let n = core::cmp::min(msg.payload.len(), max_len as usize);
     if crate::sec_mem::copy_to_user(buf_ptr, &msg.payload[..n]).is_err() {
-        close_msg_cap(msg.capability);
+        close_transferred_cap(msg.capability);
         return EFAULT;
     }
 
     let mut cap_status: u32 = 0; // 0 = OK / No cap, 1 = CAP_REVOKED, 2 = CAP_INVALID
     let mut cap_bytes_opt: Option<[u8; 8]> = None;
+    let mut registered_fd: Option<(u64, u32, crate::cap::CapHandle)> = None;
 
     if let Some(cap) = msg.capability {
         match crate::cap::check_rights(cap, crate::cap::Rights::empty()) {
             Ok(_) => {
-                let mut bytes = [0u8; 8];
-                bytes[..4].copy_from_slice(&cap.slot.to_le_bytes());
-                bytes[4..8].copy_from_slice(&cap.generation.to_le_bytes());
-                cap_bytes_opt = Some(bytes);
-                cap_status = 0;
+                if out_cap_ptr != 0 {
+                    let pid = crate::task::process::current_pid();
+                    let fd_opt = crate::task::process::with_cap_table(pid, |t| {
+                        crate::syscall_cap::alloc_and_insert_cap_in_table(t, cap, 1000)
+                    })
+                    .flatten();
+
+                    match fd_opt {
+                        Some(fd) => {
+                            registered_fd = Some((pid, fd, cap));
+                            let mut bytes = [0u8; 8];
+                            bytes[..4].copy_from_slice(&fd.to_le_bytes());
+                            bytes[4..8].copy_from_slice(&cap.generation.to_le_bytes());
+                            cap_bytes_opt = Some(bytes);
+                            cap_status = 0;
+                        }
+                        None => {
+                            close_transferred_cap(Some(cap));
+                            return EACCES;
+                        }
+                    }
+                } else {
+                    close_transferred_cap(Some(cap));
+                    cap_status = 0;
+                }
             }
             Err(crate::cap::CapError::Revoked) => {
+                close_transferred_cap(Some(cap));
                 cap_bytes_opt = Some([0u8; 8]);
                 cap_status = 1; // CAP_REVOKED
             }
             Err(_) => {
+                close_transferred_cap(Some(cap));
                 cap_bytes_opt = Some([0u8; 8]);
                 cap_status = 2; // CAP_INVALID
             }
         }
     }
 
+    let rollback_cap = |reg: Option<(u64, u32, crate::cap::CapHandle)>| {
+        if let Some((pid, fd, cap)) = reg {
+            let _ = crate::task::process::with_cap_table(pid, |t| {
+                crate::syscall_cap::remove_entry_from_table(t, fd, cap)
+            });
+            if is_transfer {
+                let _ = crate::cap::close(cap);
+            }
+        }
+    };
+
     if out_cap_ptr != 0 {
         if let Some(ref cap_bytes) = cap_bytes_opt {
             if crate::sec_mem::copy_to_user(out_cap_ptr, cap_bytes).is_err() {
-                close_msg_cap(msg.capability);
+                rollback_cap(registered_fd);
                 return EFAULT;
             }
         }
@@ -432,7 +474,7 @@ fn copy_ipc_msg_to_user(
 
     if out_status_ptr != 0 {
         if crate::sec_mem::copy_to_user(out_status_ptr, &cap_status.to_le_bytes()).is_err() {
-            close_msg_cap(msg.capability);
+            rollback_cap(registered_fd);
             return EFAULT;
         }
     }

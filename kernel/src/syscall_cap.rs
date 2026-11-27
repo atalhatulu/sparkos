@@ -62,6 +62,37 @@ pub fn find_fd_in_table(table: &[(u32, CapHandle)], fd: u32) -> Option<CapHandle
     table.iter().find(|(t_fd, _)| *t_fd == fd).map(|(_, h)| *h)
 }
 
+/// Alınan IPC capability'si için tabloda `min_fd` (>= 3) ve üzeri ilk boş FD'yi
+/// bulur ve `(fd, handle)` olarak kaydeder. `u32::MAX` sentinel olarak ayrılmıştır.
+pub fn alloc_and_insert_cap_in_table(
+    table: &mut Vec<(u32, CapHandle)>,
+    handle: CapHandle,
+    min_fd: u32,
+) -> Option<u32> {
+    let mut fd = min_fd.max(3);
+    loop {
+        if fd == u32::MAX {
+            return None;
+        }
+        if !table.iter().any(|(t_fd, _)| *t_fd == fd) {
+            table.push((fd, handle));
+            return Some(fd);
+        }
+        fd = fd.checked_add(1)?;
+    }
+}
+
+/// Tablodan belirli bir `(fd, handle)` kaydını capability'yi kapatmadan kaldırır
+/// (hata durumunda rollback için).
+pub fn remove_entry_from_table(table: &mut Vec<(u32, CapHandle)>, fd: u32, handle: CapHandle) -> bool {
+    if let Some(index) = table.iter().position(|(t_fd, h)| *t_fd == fd && *h == handle) {
+        table.remove(index);
+        true
+    } else {
+        false
+    }
+}
+
 /// Process stdio seed (B1). fd 0/1/2'ye READ|WRITE capability verir.
 /// `create_user_process` / spawn sonunda bir kez çağrılır; aksi halde tüm user çıktısı
 /// (SYS_WRITE fd 1/2) EACCES alır ve sistem "bozulur".
