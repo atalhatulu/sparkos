@@ -16401,4 +16401,143 @@ mod ipc_abi_fix_tests {
         let _ = cap::close(h1);
         let _ = cap::close(h2);
     }
+
+    #[test]
+    fn test_spfs_v2_double_indirect_write_read_and_rollback() {
+        use crate::fs::{
+            BLOCK_SIZE, DIRECT_BLOCKS_COUNT, FsError, InodeV2, MAX_SINGLE_INDIRECT_SIZE,
+            PTRS_PER_BLOCK, SpfsV2Engine,
+        };
+
+        let mut engine = SpfsV2Engine::new(512);
+        let initial_free = engine.allocator.free_blocks;
+        let mut inode = InodeV2 {
+            inode_id: 42,
+            file_type: 1,
+            flags: 3,
+            permissions: 0o644,
+            uid: 0,
+            gid: 0,
+            size: 0,
+            block_count: 0,
+            direct_blocks: [0; 6],
+            indirect_block: 0,
+            double_indirect: 0,
+            _reserved: [0; 12],
+        };
+
+        // > 67 KiB (MAX_SINGLE_INDIRECT_SIZE = 68,608 bytes): 134 + 3 = 137 blocks (70,144 bytes)
+        let payload_len = MAX_SINGLE_INDIRECT_SIZE + (3 * BLOCK_SIZE);
+        let mut payload = alloc::vec![0u8; payload_len];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = ((i * 31 + 7) & 0xFF) as u8;
+        }
+
+        let written = engine
+            .write_file_transactional(&mut inode, &payload)
+            .expect("double-indirect write must succeed");
+        assert_eq!(written, payload_len);
+        assert_eq!(inode.size as usize, payload_len);
+        assert_ne!(inode.indirect_block, 0);
+        assert_ne!(inode.double_indirect, 0);
+
+        let expected_blocks = DIRECT_BLOCKS_COUNT + PTRS_PER_BLOCK + 3;
+        // data blocks + 1 single indirect + 1 double root + 1 double L2
+        assert_eq!(
+            engine.allocator.free_blocks,
+            initial_free - (expected_blocks as u32 + 3)
+        );
+
+        let read_back = engine.read_file(&inode).expect("read_file must succeed");
+        assert_eq!(read_back, payload);
+
+        engine.truncate_and_reclaim(&mut inode);
+        assert_eq!(engine.allocator.free_blocks, initial_free);
+        assert_eq!(inode.double_indirect, 0);
+        assert_eq!(inode.indirect_block, 0);
+
+        // Rollback when metadata block allocation fails:
+        // Total free blocks = data_blocks + 1 (not enough for single + double_root + double_l2)
+        let needed_data = (payload_len + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        let tight_engine_total = needed_data as u32 + 2; // +1 reserved block 0 + 1 spare
+        let mut tight_engine = SpfsV2Engine::new(tight_engine_total);
+        let tight_initial_free = tight_engine.allocator.free_blocks;
+        let err = tight_engine.write_file_transactional(&mut inode, &payload);
+        assert_eq!(err, Err(FsError::NoSpace));
+        assert_eq!(tight_engine.allocator.free_blocks, tight_initial_free);
+        assert_eq!(inode.size, 0);
+        assert_eq!(inode.indirect_block, 0);
+        assert_eq!(inode.double_indirect, 0);
+    }
+
+    #[test]
+    fn test_dispatch_fs_request_o_creat_non_truncate_and_offset_write() {
+        use crate::fs::{
+            FS_OP_CLOSE, FS_OP_UNLINK, FsRequest, O_CREAT, O_RDWR,
+            dispatch_fs_request,
+        };
+
+        let path = "/host_fs_ipc_non_trunc_test.txt";
+        let initial = b"HELLO_WORLD_1234";
+
+        let req_create = FsRequest::new_open(path, O_CREAT | O_RDWR, 0o644);
+        let (resp_open1, _) = dispatch_fs_request(&req_create, None);
+        assert!(resp_open1.is_ok());
+        assert_ne!(resp_open1.handle, 0);
+
+        // Write initial content via handle (without path in write req)
+        let req_write1 = FsRequest::new_write(resp_open1.handle, 0, initial.len() as u64);
+        let (resp_w1, _) = dispatch_fs_request(&req_write1, Some(initial));
+        assert!(resp_w1.is_ok());
+        assert_eq!(resp_w1.bytes_transferred, initial.len() as u64);
+
+        // Re-open with O_CREAT -> must NOT truncate existing content
+        let (resp_open2, _) = dispatch_fs_request(&req_create, None);
+        assert!(resp_open2.is_ok());
+        assert_ne!(resp_open2.handle, 0);
+        assert_ne!(resp_open2.handle, resp_open1.handle);
+        assert_eq!(resp_open2.size, initial.len() as u64);
+
+        // Offset write via second handle: replace "WORLD" at offset 6 with "SPARK"
+        let patch = b"SPARK";
+        let req_write2 = FsRequest::new_write(resp_open2.handle, 6, patch.len() as u64);
+        let (resp_w2, _) = dispatch_fs_request(&req_write2, Some(patch));
+        assert!(resp_w2.is_ok());
+        assert_eq!(resp_w2.bytes_transferred, patch.len() as u64);
+
+        // Read back via handle (without path)
+        let req_read = FsRequest::new_read(resp_open2.handle, 0, initial.len() as u64);
+        let (resp_r, bytes) = dispatch_fs_request(&req_read, None);
+        assert!(resp_r.is_ok());
+        assert_eq!(&bytes[..], b"HELLO_SPARK_1234");
+
+        // Close handles and verify closed handle returns EBADF
+        let mut req_close1 = FsRequest::empty();
+        req_close1.opcode = FS_OP_CLOSE;
+        req_close1.handle = resp_open1.handle;
+        assert!(dispatch_fs_request(&req_close1, None).0.is_ok());
+
+        let mut req_close2 = FsRequest::empty();
+        req_close2.opcode = FS_OP_CLOSE;
+        req_close2.handle = resp_open2.handle;
+        assert!(dispatch_fs_request(&req_close2, None).0.is_ok());
+
+        let (resp_after_close, _) = dispatch_fs_request(&req_read, None);
+        assert_eq!(resp_after_close.status, spark_abi::errno::EBADF as u32);
+
+        let mut req_unlink = FsRequest::empty();
+        req_unlink.opcode = FS_OP_UNLINK;
+        req_unlink.set_path(path);
+        assert!(dispatch_fs_request(&req_unlink, None).0.is_ok());
+    }
+
+    #[test]
+    fn test_spark_abi_errno_parity() {
+        assert_eq!(spark_abi::errno::EEXIST, 17);
+        assert_eq!(spark_abi::errno::EEXIST_RET, (-17i64) as u64);
+        assert_eq!(spark_abi::errno::ETIMEDOUT, 110);
+        assert_eq!(spark_abi::errno::ETIMEDOUT_RET, (-110i64) as u64);
+        assert_eq!(spark_abi::errno::ECONNREFUSED, 111);
+        assert_eq!(spark_abi::errno::ECONNREFUSED_RET, (-111i64) as u64);
+    }
 }

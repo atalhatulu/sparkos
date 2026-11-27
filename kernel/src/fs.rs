@@ -177,24 +177,85 @@ impl SpfsV2Engine {
         }
 
         let needed_blocks = (data.len() + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        let mut staging_allocations: Vec<u32> = Vec::new();
+        let max_blocks = DIRECT_BLOCKS_COUNT + PTRS_PER_BLOCK + (PTRS_PER_BLOCK * PTRS_PER_BLOCK);
+        if needed_blocks > max_blocks {
+            return Err(FsError::NoSpace);
+        }
 
-        // 1. Transactional check & block pre-allocation
+        let need_single_indirect = needed_blocks > DIRECT_BLOCKS_COUNT;
+        let double_data_blocks = needed_blocks.saturating_sub(DIRECT_BLOCKS_COUNT + PTRS_PER_BLOCK);
+        let need_double_root = double_data_blocks > 0;
+        let double_l2_tables_needed = if double_data_blocks > 0 {
+            (double_data_blocks + PTRS_PER_BLOCK - 1) / PTRS_PER_BLOCK
+        } else {
+            0
+        };
+
+        let mut staging_data: Vec<u32> = Vec::with_capacity(needed_blocks);
+        let mut staging_indirect: Option<u32> = None;
+        let mut staging_double_root: Option<u32> = None;
+        let mut staging_double_l2: Vec<u32> = Vec::with_capacity(double_l2_tables_needed);
+
+        let rollback = |alloc: &mut BlockAllocator,
+                        data_blks: Vec<u32>,
+                        ind: Option<u32>,
+                        droot: Option<u32>,
+                        dl2: Vec<u32>| {
+            for blk in data_blks {
+                alloc.free_block(blk);
+            }
+            if let Some(blk) = ind {
+                alloc.free_block(blk);
+            }
+            if let Some(blk) = droot {
+                alloc.free_block(blk);
+            }
+            for blk in dl2 {
+                alloc.free_block(blk);
+            }
+        };
+
+        // 1. Transactional check & pre-allocation of all data + indirect metadata blocks
         for _ in 0..needed_blocks {
             match self.allocator.allocate_block() {
-                Some(blk) => staging_allocations.push(blk),
+                Some(blk) => staging_data.push(blk),
                 None => {
-                    // Rollback all staged allocations (Zero-Orphan guarantee)
-                    for blk in staging_allocations {
-                        self.allocator.free_block(blk);
-                    }
+                    rollback(&mut self.allocator, staging_data, staging_indirect, staging_double_root, staging_double_l2);
                     return Err(FsError::NoSpace);
                 }
             }
         }
+        if need_single_indirect {
+            match self.allocator.allocate_block() {
+                Some(blk) => staging_indirect = Some(blk),
+                None => {
+                    rollback(&mut self.allocator, staging_data, staging_indirect, staging_double_root, staging_double_l2);
+                    return Err(FsError::NoSpace);
+                }
+            }
+        }
+        if need_double_root {
+            match self.allocator.allocate_block() {
+                Some(blk) => staging_double_root = Some(blk),
+                None => {
+                    rollback(&mut self.allocator, staging_data, staging_indirect, staging_double_root, staging_double_l2);
+                    return Err(FsError::NoSpace);
+                }
+            }
+            for _ in 0..double_l2_tables_needed {
+                match self.allocator.allocate_block() {
+                    Some(blk) => staging_double_l2.push(blk),
+                    None => {
+                        rollback(&mut self.allocator, staging_data, staging_indirect, staging_double_root, staging_double_l2);
+                        return Err(FsError::NoSpace);
+                    }
+                }
+            }
+        }
 
-        // 2. Write data into allocated blocks
-        let mut blk_iter = staging_allocations.into_iter();
+        // 2. Write data into allocated blocks and wire inode tables
+        let mut blk_iter = staging_data.into_iter();
+        let mut dl2_iter = staging_double_l2.into_iter();
         let mut bytes_written = 0usize;
         let mut block_idx = 0usize;
 
@@ -206,22 +267,46 @@ impl SpfsV2Engine {
 
             self.block_data.insert(blk, block_buf);
 
-            // Assign to Inode pointers
             if block_idx < DIRECT_BLOCKS_COUNT {
                 inode.direct_blocks[block_idx] = blk;
             } else if block_idx < DIRECT_BLOCKS_COUNT + PTRS_PER_BLOCK {
                 if inode.indirect_block == 0 {
-                    // Allocate single indirect table block
-                    if let Some(table_blk) = self.allocator.allocate_block() {
-                        inode.indirect_block = table_blk;
-                        self.block_data.insert(table_blk, [0u8; BLOCK_SIZE]);
-                    }
+                    let table_blk = staging_indirect.take().unwrap();
+                    inode.indirect_block = table_blk;
+                    self.block_data.insert(table_blk, [0u8; BLOCK_SIZE]);
                 }
-                // Store blk into indirect table
                 let indirect_slot = block_idx - DIRECT_BLOCKS_COUNT;
                 if let Some(table_buf) = self.block_data.get_mut(&inode.indirect_block) {
-                    let le_bytes = blk.to_le_bytes();
-                    table_buf[indirect_slot * 4..(indirect_slot + 1) * 4].copy_from_slice(&le_bytes);
+                    table_buf[indirect_slot * 4..(indirect_slot + 1) * 4].copy_from_slice(&blk.to_le_bytes());
+                }
+            } else {
+                if inode.double_indirect == 0 {
+                    let droot_blk = staging_double_root.take().unwrap();
+                    inode.double_indirect = droot_blk;
+                    self.block_data.insert(droot_blk, [0u8; BLOCK_SIZE]);
+                }
+                let dbl_idx = block_idx - (DIRECT_BLOCKS_COUNT + PTRS_PER_BLOCK);
+                let l1_slot = dbl_idx / PTRS_PER_BLOCK;
+                let l2_slot = dbl_idx % PTRS_PER_BLOCK;
+
+                let existing_l2 = self.block_data.get(&inode.double_indirect).map(|dtable| {
+                    let ptr_bytes: [u8; 4] = dtable[l1_slot * 4..(l1_slot + 1) * 4].try_into().unwrap_or([0; 4]);
+                    u32::from_le_bytes(ptr_bytes)
+                }).unwrap_or(0);
+
+                let l2_blk = if existing_l2 != 0 {
+                    existing_l2
+                } else {
+                    let new_l2 = dl2_iter.next().unwrap();
+                    if let Some(dtable) = self.block_data.get_mut(&inode.double_indirect) {
+                        dtable[l1_slot * 4..(l1_slot + 1) * 4].copy_from_slice(&new_l2.to_le_bytes());
+                    }
+                    self.block_data.insert(new_l2, [0u8; BLOCK_SIZE]);
+                    new_l2
+                };
+
+                if let Some(l2_buf) = self.block_data.get_mut(&l2_blk) {
+                    l2_buf[l2_slot * 4..(l2_slot + 1) * 4].copy_from_slice(&blk.to_le_bytes());
                 }
             }
 
@@ -232,6 +317,45 @@ impl SpfsV2Engine {
         inode.size = data.len() as u32;
         inode.block_count = block_idx as u32;
         Ok(bytes_written)
+    }
+
+    /// Reads the full byte contents of an InodeV2 across direct, single-indirect, and double-indirect blocks.
+    pub fn read_file(&self, inode: &InodeV2) -> Result<Vec<u8>, FsError> {
+        let total_size = inode.size as usize;
+        if total_size == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mut out = Vec::with_capacity(total_size);
+        let needed_blocks = (total_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
+
+        for block_idx in 0..needed_blocks {
+            let blk = if block_idx < DIRECT_BLOCKS_COUNT {
+                inode.direct_blocks[block_idx]
+            } else if block_idx < DIRECT_BLOCKS_COUNT + PTRS_PER_BLOCK {
+                let table_buf = self.block_data.get(&inode.indirect_block).ok_or(FsError::CorruptedMetadata)?;
+                let slot = block_idx - DIRECT_BLOCKS_COUNT;
+                let ptr_bytes: [u8; 4] = table_buf[slot * 4..(slot + 1) * 4].try_into().map_err(|_| FsError::CorruptedMetadata)?;
+                u32::from_le_bytes(ptr_bytes)
+            } else {
+                let dtable = self.block_data.get(&inode.double_indirect).ok_or(FsError::CorruptedMetadata)?;
+                let dbl_idx = block_idx - (DIRECT_BLOCKS_COUNT + PTRS_PER_BLOCK);
+                let l1_slot = dbl_idx / PTRS_PER_BLOCK;
+                let l2_slot = dbl_idx % PTRS_PER_BLOCK;
+                let l1_bytes: [u8; 4] = dtable[l1_slot * 4..(l1_slot + 1) * 4].try_into().map_err(|_| FsError::CorruptedMetadata)?;
+                let l2_blk = u32::from_le_bytes(l1_bytes);
+                let l2_buf = self.block_data.get(&l2_blk).ok_or(FsError::CorruptedMetadata)?;
+                let l2_bytes: [u8; 4] = l2_buf[l2_slot * 4..(l2_slot + 1) * 4].try_into().map_err(|_| FsError::CorruptedMetadata)?;
+                u32::from_le_bytes(l2_bytes)
+            };
+
+            let block_buf = self.block_data.get(&blk).ok_or(FsError::CorruptedMetadata)?;
+            let remaining = total_size - out.len();
+            let take = remaining.min(BLOCK_SIZE);
+            out.extend_from_slice(&block_buf[..take]);
+        }
+
+        Ok(out)
     }
 
     /// Truncates / reclaims all direct and indirect blocks assigned to an InodeV2.
@@ -1632,18 +1756,45 @@ pub use spark_abi::fs::{
     O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, O_TRUNC, O_APPEND,
 };
 
+static FS_IPC_HANDLES: spin::Lazy<Mutex<alloc::collections::BTreeMap<u32, String>>> =
+    spin::Lazy::new(|| Mutex::new(alloc::collections::BTreeMap::new()));
+static NEXT_FS_IPC_HANDLE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+
+fn resolve_fs_ipc_path(req: &FsRequest) -> Option<String> {
+    if req.handle != 0 {
+        FS_IPC_HANDLES.lock().get(&req.handle).cloned()
+    } else {
+        let p = req.path_str();
+        if p.is_empty() { None } else { Some(String::from(p)) }
+    }
+}
+
 /// Ring-3 FS Servis IPC Dağıtıcısı (Faz 5.1)
 pub fn dispatch_fs_request(req: &FsRequest, data_payload: Option<&[u8]>) -> (FsResponse, Vec<u8>) {
     match req.opcode {
         FS_OP_OPEN => {
             let path = req.path_str();
-            if req.flags & O_CREAT != 0 {
+            let exists = read_file_bytes(path).is_ok();
+            if !exists {
+                if req.flags & O_CREAT != 0 {
+                    if write_file_bytes(path, &[]).is_err() {
+                        return (FsResponse::err(spark_abi::errno::EIO as u32), Vec::new());
+                    }
+                } else {
+                    return (FsResponse::err(spark_abi::errno::ENOENT as u32), Vec::new());
+                }
+            } else if req.flags & O_TRUNC != 0 {
                 if write_file_bytes(path, &[]).is_err() {
                     return (FsResponse::err(spark_abi::errno::EIO as u32), Vec::new());
                 }
             }
             if let Ok(content) = read_file_bytes(path) {
-                let mut resp = FsResponse::ok(1, content.len() as u64);
+                let mut handle = NEXT_FS_IPC_HANDLE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                if handle == 0 {
+                    handle = NEXT_FS_IPC_HANDLE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                }
+                FS_IPC_HANDLES.lock().insert(handle, String::from(path));
+                let mut resp = FsResponse::ok(handle, content.len() as u64);
                 resp.size = content.len() as u64;
                 (resp, Vec::new())
             } else {
@@ -1651,8 +1802,10 @@ pub fn dispatch_fs_request(req: &FsRequest, data_payload: Option<&[u8]>) -> (FsR
             }
         }
         FS_OP_READ => {
-            let path = req.path_str();
-            if let Ok(content) = read_file_bytes(path) {
+            let Some(path) = resolve_fs_ipc_path(req) else {
+                return (FsResponse::err(spark_abi::errno::EBADF as u32), Vec::new());
+            };
+            if let Ok(content) = read_file_bytes(&path) {
                 let start = usize::try_from(req.offset).unwrap_or(content.len()).min(content.len());
                 let len = usize::try_from(req.length).unwrap_or(usize::MAX);
                 let end = start.checked_add(len).unwrap_or(content.len()).min(content.len());
@@ -1663,10 +1816,15 @@ pub fn dispatch_fs_request(req: &FsRequest, data_payload: Option<&[u8]>) -> (FsR
             }
         }
         FS_OP_WRITE => {
-            let path = req.path_str();
+            let Some(path) = resolve_fs_ipc_path(req) else {
+                return (FsResponse::err(spark_abi::errno::EBADF as u32), Vec::new());
+            };
+            let Ok(offset) = usize::try_from(req.offset) else {
+                return (FsResponse::err(spark_abi::errno::EINVAL as u32), Vec::new());
+            };
             let payload = data_payload.unwrap_or(&[]);
-            if write_file_bytes(path, payload).is_ok() {
-                (FsResponse::ok(req.handle, payload.len() as u64), Vec::new())
+            if let Ok(written) = write_file_chunk(&path, offset, payload) {
+                (FsResponse::ok(req.handle, written as u64), Vec::new())
             } else {
                 (FsResponse::err(spark_abi::errno::EIO as u32), Vec::new())
             }
@@ -1697,7 +1855,13 @@ pub fn dispatch_fs_request(req: &FsRequest, data_payload: Option<&[u8]>) -> (FsR
                 (FsResponse::err(spark_abi::errno::ENOENT as u32), Vec::new())
             }
         }
-        FS_OP_CLOSE | FS_OP_SYNC => {
+        FS_OP_CLOSE => {
+            if req.handle != 0 && FS_IPC_HANDLES.lock().remove(&req.handle).is_none() {
+                return (FsResponse::err(spark_abi::errno::EBADF as u32), Vec::new());
+            }
+            (FsResponse::ok(req.handle, 0), Vec::new())
+        }
+        FS_OP_SYNC => {
             (FsResponse::ok(req.handle, 0), Vec::new())
         }
         _ => (FsResponse::err(spark_abi::errno::ENOSYS as u32), Vec::new()),
