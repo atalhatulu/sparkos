@@ -883,6 +883,349 @@ fn test_sigaction_and_sigterm_ring3_delivery() {
     serial_println!("[REGRESSION] PASS Harden SYS_SIGACTION + SIGTERM Ring-3 handler delivery");
 }
 
+fn spawn_ring3_machine_code(name: &str, code: &[u8]) -> u64 {
+    let cr3 = memory::clone_active_cr3().expect("clone_active_cr3 for ring3 test");
+    let code_va = memory::USER_ADDR_BASE;
+    let stack_base = memory::USER_STACK_TOP - 4096;
+    memory::map_user_page_in_cr3(cr3, code_va, false).expect("map ring3 test code");
+    memory::map_user_page_in_cr3(cr3, stack_base, true).expect("map ring3 test stack");
+    memory::write_user_region_in_cr3(cr3, code_va, code, code.len() as u64);
+    process::create_user_process(
+        name,
+        code_va,
+        memory::USER_STACK_TOP,
+        cr3,
+        crate::gdt::GDT.1.user_code_selector.0,
+        crate::gdt::GDT.1.user_data_selector.0,
+    )
+}
+
+fn test_net_frame_and_kill_waitpid_ring3_auth() {
+    use spark_abi::errno::{EACCES_RET, EAGAIN_RET, ENOENT_RET, EPERM_RET};
+    use spark_abi::syscall::{SYS_EXIT, SYS_KILL, SYS_NET_RECV_FRAME, SYS_NET_SEND_FRAME, SYS_WAITPID};
+
+    let baseline = memory::get_memory_stats().0;
+    let buf_va = memory::USER_STACK_TOP - 256;
+
+    // Dummy stopped target process (not a child of the Ring-3 caller).
+    let target_cr3 = memory::clone_active_cr3().expect("target cr3");
+    process::set_preemption_enabled(false);
+    let target_pid = process::create_user_process(
+        "harden-auth-target",
+        memory::USER_ADDR_BASE,
+        memory::USER_STACK_TOP,
+        target_cr3,
+        crate::gdt::GDT.1.user_code_selector.0,
+        crate::gdt::GDT.1.user_data_selector.0,
+    );
+    process::remove_process_from_ready(target_pid);
+    process::set_preemption_enabled(true);
+
+    // Ring-3 caller without Device+IO or Process+DESTROY caps:
+    // 1) SYS_NET_SEND_FRAME(buf_va, 16) -> must return EACCES_RET (-13)
+    // 2) SYS_NET_RECV_FRAME(buf_va, 16) -> must return EACCES_RET (-13)
+    // 3) SYS_KILL(target_pid, 9)        -> must return EPERM_RET (-1)
+    // 4) SYS_WAITPID(target_pid)        -> must return EPERM_RET (-1)
+    // Exits with 0 on success, or step index (1..4) on failure.
+    let mut code = alloc::vec::Vec::new();
+    let emit_fail_exit = |c: &mut alloc::vec::Vec<u8>, code_val: u8| {
+        c.extend_from_slice(&[0xBF, code_val, 0, 0, 0]); // mov edi, code_val
+        c.extend_from_slice(&[0xB8, SYS_EXIT as u8, 0, 0, 0]); // mov eax, SYS_EXIT
+        c.extend_from_slice(&[0xCD, 0x80]); // int 0x80
+    };
+
+    // 1) SYS_NET_SEND_FRAME(buf_va, 16)
+    code.extend_from_slice(&[0xB8, SYS_NET_SEND_FRAME as u8, 0, 0, 0]);
+    code.extend_from_slice(&[0x48, 0xBF]);
+    code.extend_from_slice(&buf_va.to_le_bytes());
+    code.extend_from_slice(&[0xBE, 16, 0, 0, 0]);
+    code.extend_from_slice(&[0xCD, 0x80]);
+    code.extend_from_slice(&[0x48, 0x83, 0xF8, EACCES_RET as i8 as u8]); // cmp rax, -13
+    code.extend_from_slice(&[0x74, 12]); // je +12
+    emit_fail_exit(&mut code, 1);
+
+    // 2) SYS_NET_RECV_FRAME(buf_va, 16)
+    code.extend_from_slice(&[0xB8, SYS_NET_RECV_FRAME as u8, 0, 0, 0]);
+    code.extend_from_slice(&[0x48, 0xBF]);
+    code.extend_from_slice(&buf_va.to_le_bytes());
+    code.extend_from_slice(&[0xBE, 16, 0, 0, 0]);
+    code.extend_from_slice(&[0xCD, 0x80]);
+    code.extend_from_slice(&[0x48, 0x83, 0xF8, EACCES_RET as i8 as u8]); // cmp rax, -13
+    code.extend_from_slice(&[0x74, 12]); // je +12
+    emit_fail_exit(&mut code, 2);
+
+    // 3) SYS_KILL(target_pid, 9)
+    code.extend_from_slice(&[0xB8, SYS_KILL as u8, 0, 0, 0]);
+    code.extend_from_slice(&[0x48, 0xBF]);
+    code.extend_from_slice(&target_pid.to_le_bytes());
+    code.extend_from_slice(&[0xBE, 9, 0, 0, 0]);
+    code.extend_from_slice(&[0xCD, 0x80]);
+    code.extend_from_slice(&[0x48, 0x83, 0xF8, EPERM_RET as i8 as u8]); // cmp rax, -1
+    code.extend_from_slice(&[0x74, 12]); // je +12
+    emit_fail_exit(&mut code, 3);
+
+    // 4) SYS_WAITPID(target_pid)
+    code.extend_from_slice(&[0xB8, SYS_WAITPID as u8, 0, 0, 0]);
+    code.extend_from_slice(&[0x48, 0xBF]);
+    code.extend_from_slice(&target_pid.to_le_bytes());
+    code.extend_from_slice(&[0xCD, 0x80]);
+    code.extend_from_slice(&[0x48, 0x83, 0xF8, EPERM_RET as i8 as u8]); // cmp rax, -1
+    code.extend_from_slice(&[0x74, 12]); // je +12
+    emit_fail_exit(&mut code, 4);
+
+    emit_fail_exit(&mut code, 0);
+
+    let caller_pid = spawn_ring3_machine_code("harden-auth-caller", &code);
+    let status = process::waitpid(caller_pid).expect("waitpid harden-auth-caller");
+    assert_eq!(status, 0, "Unauthorized Ring-3 net/kill/waitpid check failed at step {}", status);
+
+    // Positive net cap gate check: grant ObjectKind::Device + Rights::IO, verify SYS_NET_RECV_FRAME
+    // passes capability check (returns EAGAIN_RET when RX ring is empty, not EACCES_RET).
+    let mut pos_code = alloc::vec::Vec::new();
+    pos_code.extend_from_slice(&[0xB8, SYS_NET_RECV_FRAME as u8, 0, 0, 0]);
+    pos_code.extend_from_slice(&[0x48, 0xBF]);
+    pos_code.extend_from_slice(&buf_va.to_le_bytes());
+    pos_code.extend_from_slice(&[0xBE, 16, 0, 0, 0]);
+    pos_code.extend_from_slice(&[0xCD, 0x80]);
+    pos_code.extend_from_slice(&[0x48, 0x83, 0xF8, EACCES_RET as i8 as u8]);
+    pos_code.extend_from_slice(&[0x75, 12]); // jne +12 (not EACCES_RET)
+    emit_fail_exit(&mut pos_code, 5);
+    emit_fail_exit(&mut pos_code, 0);
+
+    let dev_cap = crate::cap::create_object(crate::cap::ObjectKind::Device).expect("dev cap");
+    let dev_io = crate::cap::grant(dev_cap, crate::cap::Rights::IO).expect("dev io cap");
+    let _ = crate::cap::close(dev_cap);
+
+    let cr3_pos = memory::clone_active_cr3().expect("clone_active_cr3 pos");
+    memory::map_user_page_in_cr3(cr3_pos, memory::USER_ADDR_BASE, false).expect("map pos code");
+    memory::map_user_page_in_cr3(cr3_pos, memory::USER_STACK_TOP - 4096, true).expect("map pos stack");
+    memory::write_user_region_in_cr3(cr3_pos, memory::USER_ADDR_BASE, &pos_code, pos_code.len() as u64);
+    process::set_preemption_enabled(false);
+    let pos_pid = process::create_user_process(
+        "harden-net-pos",
+        memory::USER_ADDR_BASE,
+        memory::USER_STACK_TOP,
+        cr3_pos,
+        crate::gdt::GDT.1.user_code_selector.0,
+        crate::gdt::GDT.1.user_data_selector.0,
+    );
+    let _ = process::with_cap_table(pos_pid, |t| t.push((50, dev_io)));
+    process::set_preemption_enabled(true);
+    let pos_status = process::waitpid(pos_pid).expect("waitpid harden-net-pos");
+    assert_eq!(pos_status, 0, "Authorized Device+IO SYS_NET_RECV_FRAME should not return EACCES_RET");
+
+    // SYS_WAITPID on_cpu & double-reap checks
+    {
+        let mut sched = process::SCHEDULER.lock();
+        let p = sched.get_process_mut(target_pid).expect("target_pid");
+        p.exited = true;
+        p.exit_code = 42;
+        p.on_cpu = Some(0);
+    }
+    assert_eq!(
+        crate::syscall::syscall_dispatcher(SYS_WAITPID, target_pid, 0, 0, 0, 0),
+        EAGAIN_RET,
+        "SYS_WAITPID must return EAGAIN_RET while target is still on_cpu"
+    );
+    {
+        let mut sched = process::SCHEDULER.lock();
+        let p = sched.get_process_mut(target_pid).expect("target_pid");
+        p.on_cpu = None;
+    }
+    assert_eq!(
+        crate::syscall::syscall_dispatcher(SYS_WAITPID, target_pid, 0, 0, 0, 0),
+        42
+    );
+    assert_eq!(
+        crate::syscall::syscall_dispatcher(SYS_WAITPID, target_pid, 0, 0, 0, 0),
+        ENOENT_RET,
+        "SYS_WAITPID must return ENOENT_RET on double-reap"
+    );
+
+    dispose_headless(target_pid);
+    assert_eq!(memory::get_memory_stats().0, baseline, "net/kill/waitpid auth test leaked frames");
+    serial_println!("[REGRESSION] PASS Harden SYS_NET_* Device+IO, SYS_KILL EPERM & SYS_WAITPID auth/reap");
+}
+
+fn test_service_attenuation_and_hijack_defense() {
+    use crate::cap::{self, ObjectKind, Rights};
+    use crate::service::{
+        ServiceDefinition, ServiceManager, ServiceRequest, ServiceState, RestartPolicy,
+        SVC_OP_LOOKUP, SVC_OP_RECONNECT, SVC_OP_REGISTER,
+    };
+
+    let ep_cap = cap::create_object(ObjectKind::Endpoint).expect("create ep cap");
+    let mut mgr = ServiceManager::new();
+    mgr.register(ServiceDefinition {
+        name: alloc::string::String::from("att_svc"),
+        path: alloc::string::String::from("att_svc"),
+        dependencies: alloc::vec::Vec::new(),
+        restart_policy: RestartPolicy::Always,
+        is_critical: false,
+        max_retries: 1,
+    })
+    .unwrap();
+
+    // Register via caller_pid = 100 (synthetic unit-test PID) with full ep_cap
+    let mut reg_req = ServiceRequest::empty();
+    reg_req.opcode = SVC_OP_REGISTER;
+    reg_req.client_pid = 100;
+    reg_req.extra = 10;
+    reg_req.set_name("att_svc");
+    let (r_reg, _) = mgr.dispatch_request_for_caller(100, &reg_req, Some(ep_cap));
+    assert!(r_reg.is_ok());
+
+    // SVC_OP_LOOKUP must return attenuated cap (Rights::WRITE only, no READ/DESTROY)
+    let mut lookup_req = ServiceRequest::empty();
+    lookup_req.opcode = SVC_OP_LOOKUP;
+    lookup_req.client_pid = 200;
+    lookup_req.set_name("att_svc");
+    let (r_lu, lu_cap) = mgr.dispatch_request_for_caller(200, &lookup_req, None);
+    assert!(r_lu.is_ok());
+    let lu_handle = lu_cap.expect("SVC_OP_LOOKUP must return cap");
+    assert!(cap::check_rights(lu_handle, Rights::WRITE).is_ok());
+    assert!(cap::check_rights(lu_handle, Rights::READ).is_err(), "attenuated cap must NOT have READ");
+    assert!(cap::check_rights(lu_handle, Rights::DESTROY).is_err(), "attenuated cap must NOT have DESTROY");
+    let _ = cap::close(lu_handle);
+
+    // SVC_OP_RECONNECT must also return attenuated cap
+    let mut rec_req = ServiceRequest::empty();
+    rec_req.opcode = SVC_OP_RECONNECT;
+    rec_req.client_pid = 200;
+    rec_req.extra = 0;
+    rec_req.set_name("att_svc");
+    let (r_rec, rec_cap) = mgr.dispatch_request_for_caller(200, &rec_req, None);
+    assert!(r_rec.is_ok());
+    let rec_handle = rec_cap.expect("SVC_OP_RECONNECT must return cap");
+    assert!(cap::check_rights(rec_handle, Rights::WRITE).is_ok());
+    assert!(cap::check_rights(rec_handle, Rights::READ).is_err());
+    let _ = cap::close(rec_handle);
+
+    // Crash -> Restarting (pid = None): hijacking by another PID must fail with EPERM
+    let _ = mgr.handle_process_exit(100, 1);
+    assert_eq!(mgr.services[0].state, ServiceState::Restarting);
+    let mut hijack_req = ServiceRequest::empty();
+    hijack_req.opcode = SVC_OP_REGISTER;
+    hijack_req.client_pid = 300;
+    hijack_req.extra = 11;
+    hijack_req.set_name("att_svc");
+    let (r_hijack_restart, _) = mgr.dispatch_request_for_caller(300, &hijack_req, None);
+    assert_eq!(r_hijack_restart.status, spark_abi::errno::EPERM as u32);
+
+    // Bring back and crash again -> Failed (max_retries=1): hijacking must fail with EPERM
+    mgr.set_service_ready("att_svc", 100, 10, Some(ep_cap)).unwrap();
+    let _ = mgr.handle_process_exit(100, 1);
+    assert_eq!(mgr.services[0].state, ServiceState::Failed);
+    let (r_hijack_fail, _) = mgr.dispatch_request_for_caller(300, &hijack_req, None);
+    assert_eq!(r_hijack_fail.status, spark_abi::errno::EPERM as u32);
+
+    // Real process without ep_id in cap_table cannot register that ep_id
+    let cr3 = memory::clone_active_cr3().expect("svc ep owner cr3");
+    process::set_preemption_enabled(false);
+    let real_pid = process::create_user_process(
+        "harden-svc-ep",
+        memory::USER_ADDR_BASE,
+        memory::USER_STACK_TOP,
+        cr3,
+        crate::gdt::GDT.1.user_code_selector.0,
+        crate::gdt::GDT.1.user_data_selector.0,
+    );
+    process::remove_process_from_ready(real_pid);
+    process::set_preemption_enabled(true);
+    let mut unowned_req = ServiceRequest::empty();
+    unowned_req.opcode = SVC_OP_REGISTER;
+    unowned_req.client_pid = real_pid;
+    unowned_req.extra = 999; // not in real_pid's cap_table
+    unowned_req.set_name("unowned_svc");
+    let (r_unowned, _) = mgr.dispatch_request_for_caller(real_pid, &unowned_req, None);
+    assert_eq!(r_unowned.status, spark_abi::errno::EPERM as u32);
+    dispose_headless(real_pid);
+
+    let _ = cap::close(ep_cap);
+    serial_println!("[REGRESSION] PASS Harden ServiceManager cap attenuation & Restarting/Failed hijack defense");
+}
+
+fn test_ipc_transfer_removes_sender_cap_slot() {
+    use spark_abi::errno::EACCES_RET;
+    use spark_abi::syscall::{SYS_CLOSE, SYS_EXIT, SYS_IPC_SEND};
+
+    let baseline = memory::get_memory_stats().0;
+    let attach_slot = 20u32;
+
+    let (ep_id, ep_cap) = crate::ipc::create_raw_endpoint(8).expect("create_raw_endpoint for transfer test");
+    let sender_ep_cap = crate::cap::grant(ep_cap, crate::cap::Rights::WRITE).expect("grant sender_ep_cap");
+    let mem_cap = crate::cap::create_object(crate::cap::ObjectKind::Memory).expect("create mem_cap");
+
+    let buf_va = memory::USER_STACK_TOP - 128;
+    // 1) SYS_IPC_SEND(ep_id, buf_va, 4, attach_slot, 1 /* TransferMode::Transfer */) -> must return 0
+    // 2) SYS_CLOSE(attach_slot) -> must return EACCES_RET (-13) because attach_slot was removed!
+    let mut code = alloc::vec::Vec::new();
+    let emit_fail_exit = |c: &mut alloc::vec::Vec<u8>, code_val: u8| {
+        c.extend_from_slice(&[0xBF, code_val, 0, 0, 0]);
+        c.extend_from_slice(&[0xB8, SYS_EXIT as u8, 0, 0, 0]);
+        c.extend_from_slice(&[0xCD, 0x80]);
+    };
+
+    // SYS_IPC_SEND(rdi=ep_id, rsi=buf_va, rdx=4, r10=attach_slot, r8=1)
+    code.extend_from_slice(&[0xB8, SYS_IPC_SEND as u8, 0, 0, 0]);
+    code.extend_from_slice(&[0xBF]);
+    code.extend_from_slice(&ep_id.to_le_bytes());
+    code.extend_from_slice(&[0x48, 0xBE]);
+    code.extend_from_slice(&buf_va.to_le_bytes());
+    code.extend_from_slice(&[0xBA, 4, 0, 0, 0]); // mov edx, 4
+    code.extend_from_slice(&[0x41, 0xBA]); // mov r10d, attach_slot
+    code.extend_from_slice(&attach_slot.to_le_bytes());
+    code.extend_from_slice(&[0x41, 0xB8, 1, 0, 0, 0]); // mov r8d, 1 (Transfer)
+    code.extend_from_slice(&[0xCD, 0x80]);
+    code.extend_from_slice(&[0x48, 0x85, 0xC0]); // test rax, rax
+    code.extend_from_slice(&[0x74, 12]); // je +12
+    emit_fail_exit(&mut code, 1);
+
+    // SYS_CLOSE(attach_slot) -> must return EACCES_RET (-13)
+    code.extend_from_slice(&[0xB8, SYS_CLOSE as u8, 0, 0, 0]);
+    code.extend_from_slice(&[0xBF]);
+    code.extend_from_slice(&attach_slot.to_le_bytes());
+    code.extend_from_slice(&[0xCD, 0x80]);
+    code.extend_from_slice(&[0x48, 0x83, 0xF8, EACCES_RET as i8 as u8]);
+    code.extend_from_slice(&[0x74, 12]); // je +12
+    emit_fail_exit(&mut code, 2);
+
+    emit_fail_exit(&mut code, 0);
+
+    let cr3 = memory::clone_active_cr3().expect("clone_active_cr3 transfer");
+    memory::map_user_page_in_cr3(cr3, memory::USER_ADDR_BASE, false).expect("map transfer code");
+    memory::map_user_page_in_cr3(cr3, memory::USER_STACK_TOP - 4096, true).expect("map transfer stack");
+    memory::write_user_region_in_cr3(cr3, memory::USER_ADDR_BASE, &code, code.len() as u64);
+
+    process::set_preemption_enabled(false);
+    let pid = process::create_user_process(
+        "harden-ipc-xfer",
+        memory::USER_ADDR_BASE,
+        memory::USER_STACK_TOP,
+        cr3,
+        crate::gdt::GDT.1.user_code_selector.0,
+        crate::gdt::GDT.1.user_data_selector.0,
+    );
+    let _ = process::with_cap_table(pid, |t| {
+        t.push((ep_id, sender_ep_cap));
+        t.push((attach_slot, mem_cap));
+    });
+    process::set_preemption_enabled(true);
+
+    let status = process::waitpid(pid).expect("waitpid harden-ipc-xfer");
+    assert_eq!(status, 0, "TransferMode::Transfer cap_table cleanup failed at step {}", status);
+
+    // Drain the endpoint message and clean up the transferred capability + endpoint
+    if let Ok(Some(msg)) = crate::ipc::raw_ipc_try_recv(ep_id, ep_cap) {
+        if let Some(xfer_cap) = msg.capability {
+            let _ = crate::cap::close(xfer_cap);
+        }
+    }
+    crate::ipc::cleanup_unregistered_endpoint(ep_id, ep_cap);
+    assert_eq!(memory::get_memory_stats().0, baseline, "IPC transfer test leaked frames");
+    serial_println!("[REGRESSION] PASS Harden TransferMode::Transfer removes attach_slot from sender cap_table");
+}
+
 pub fn run() {
     test_caller_identity_and_dispatchers();
     test_sec_mem_page_end_cstr_and_negative_paths();
@@ -895,4 +1238,7 @@ pub fn run() {
     test_sigkill_reclaims_frames_and_wakes_waitpid();
     test_sigcont_does_not_corrupt_blocked_process();
     test_sigaction_and_sigterm_ring3_delivery();
+    test_net_frame_and_kill_waitpid_ring3_auth();
+    test_service_attenuation_and_hijack_defense();
+    test_ipc_transfer_removes_sender_cap_slot();
 }

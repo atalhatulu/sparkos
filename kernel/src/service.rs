@@ -54,6 +54,17 @@ pub struct ServiceManager {
 
 pub static SERVICE_MANAGER: IrqMutex<ServiceManager> = IrqMutex::new(ServiceManager::new());
 
+/// Attenuates a service endpoint capability to `Rights::WRITE` before handing
+/// it to a client via `SVC_OP_LOOKUP` or `SVC_OP_RECONNECT`.
+fn attenuate_endpoint_cap(cap: Option<CapHandle>) -> Result<Option<CapHandle>, u32> {
+    match cap {
+        Some(ep_cap) => crate::cap::grant(ep_cap, crate::cap::Rights::WRITE)
+            .map(Some)
+            .map_err(|e| e.to_errno() as u32),
+        None => Ok(None),
+    }
+}
+
 impl ServiceManager {
     pub const fn new() -> Self {
         Self {
@@ -272,9 +283,21 @@ impl ServiceManager {
                 if name.is_empty() {
                     return (ServiceResponse::err(spark_abi::errno::EINVAL as u32), None);
                 }
+                let ep_id = req.extra as u32;
+                if caller_pid > 0 {
+                    if let Some(has_ep) = crate::task::process::with_cap_table(caller_pid, |t| {
+                        match attached_cap {
+                            Some(cap) => t.iter().any(|(fd, h)| *fd == ep_id && *h == cap),
+                            None => crate::syscall_cap::find_fd_in_table(t, ep_id).is_some(),
+                        }
+                    }) {
+                        if !has_ep {
+                            return (ServiceResponse::err(spark_abi::errno::EPERM as u32), None);
+                        }
+                    }
+                }
                 if let Some(existing) = self.services.iter().find(|s| s.def.name == name) {
-                    if existing.state == ServiceState::Running
-                        && existing.pid.is_some()
+                    if (existing.pid.is_some() || existing.state != ServiceState::Stopped)
                         && existing.pid != Some(caller_pid)
                     {
                         return (ServiceResponse::err(spark_abi::errno::EPERM as u32), None);
@@ -293,7 +316,6 @@ impl ServiceManager {
                     return (ServiceResponse::err(spark_abi::errno::EINVAL as u32), None);
                 }
 
-                let ep_id = req.extra as u32;
                 if self
                     .set_service_ready(name, caller_pid, ep_id, attached_cap)
                     .is_err()
@@ -311,7 +333,10 @@ impl ServiceManager {
             SVC_OP_LOOKUP => {
                 let name = req.name_str();
                 if let Some((ep, cap, pid, gen)) = self.lookup(name) {
-                    (ServiceResponse::ok(ep, pid, gen, 0), cap)
+                    match attenuate_endpoint_cap(cap) {
+                        Ok(attenuated) => (ServiceResponse::ok(ep, pid, gen, 0), attenuated),
+                        Err(err) => (ServiceResponse::err(err), None),
+                    }
                 } else {
                     (ServiceResponse::err(spark_abi::errno::ENOENT as u32), None)
                 }
@@ -353,7 +378,10 @@ impl ServiceManager {
                 let name = req.name_str();
                 let old_gen = req.extra as u32;
                 match self.reconnect(name, old_gen) {
-                    Ok((ep, cap, pid, gen)) => (ServiceResponse::ok(ep, pid, gen, 0), cap),
+                    Ok((ep, cap, pid, gen)) => match attenuate_endpoint_cap(cap) {
+                        Ok(attenuated) => (ServiceResponse::ok(ep, pid, gen, 0), attenuated),
+                        Err(err) => (ServiceResponse::err(err), None),
+                    },
                     Err(_) => (ServiceResponse::err(spark_abi::errno::EAGAIN as u32), None),
                 }
             }

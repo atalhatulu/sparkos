@@ -133,14 +133,20 @@ pub extern "C" fn syscall_dispatcher(
             let target_pid = arg1;
             let mut sched = crate::task::process::SCHEDULER.lock();
             if let Some(proc) = sched.get_process_mut(target_pid) {
-                if proc.exited || proc.reaped {
+                if pid > 0 && proc.parent_pid != Some(pid) {
+                    return spark_abi::errno::EPERM_RET;
+                }
+                if proc.reaped {
+                    return ENOENT_RET;
+                }
+                if proc.exited && proc.on_cpu.is_none() {
                     // Mask to 31 bits so bit 63 == 0 and exit status never collides
                     // with negative errno returns (-EAGAIN / -ENOENT).
                     let code = proc.exit_code & 0x7FFF_FFFF;
                     proc.reaped = true;
                     code
                 } else {
-                    // Not exited yet -> return EAGAIN (-11)
+                    // Not exited yet (or still finishing on CPU) -> return EAGAIN (-11)
                     EAGAIN
                 }
             } else {
@@ -300,6 +306,27 @@ pub extern "C" fn syscall_dispatcher(
         SYS_MKDIR => crate::syscall_storage::sys_mkdir(arg1),
         SYS_STAT => crate::syscall_storage::sys_stat(arg1, arg2),
         SYS_KILL => {
+            let authorized = if pid == 0 || arg1 == pid {
+                true
+            } else {
+                let is_parent = {
+                    let sched = crate::task::process::SCHEDULER.lock();
+                    sched.get_process(arg1).and_then(|p| p.parent_pid) == Some(pid)
+                };
+                is_parent || crate::task::process::with_cap_table(pid, |t| {
+                    t.iter().any(|(_, h)| {
+                        crate::cap::object_identity(*h)
+                            .ok()
+                            .map(|(k, _)| k == crate::cap::ObjectKind::Process)
+                            .unwrap_or(false)
+                            && crate::cap::check_rights(*h, Rights::DESTROY).is_ok()
+                    })
+                })
+                .unwrap_or(false)
+            };
+            if !authorized {
+                return spark_abi::errno::EPERM_RET;
+            }
             match crate::task::process::send_signal(arg1, arg2 as u32) {
                 Ok(_) => 0,
                 Err(_) => ESRCH_RET,
@@ -359,7 +386,16 @@ fn sys_ipc_send(ep_id: u64, buf_ptr: u64, len: u64, attach_slot: u64, mode_val: 
     };
 
     match crate::ipc::raw_ipc_send(ep_id as u32, sender_cap, &data, attached_cap, mode) {
-        Ok(_) => 0,
+        Ok(_) => {
+            if matches!(mode, crate::ipc::TransferMode::Transfer) {
+                if let Some(cap) = attached_cap {
+                    crate::task::process::with_cap_table(pid, |t| {
+                        crate::syscall_cap::remove_entry_from_table(t, attach_slot as u32, cap);
+                    });
+                }
+            }
+            0
+        }
         Err(e) => e.to_errno_ret(),
     }
 }
@@ -894,10 +930,24 @@ fn sys_ipc_create_slot(dma_fd: u64, offset: u64, len: u64) -> u64 {
 /// Maximum raw Ethernet frame length accepted by `sys_net_send_frame`.
 const MAX_NET_FRAME_LEN: usize = 8192;
 
+fn current_has_device_io_cap() -> bool {
+    let pid = crate::task::process::current_pid();
+    crate::task::process::with_cap_table(pid, |t| {
+        t.iter().any(|(_, h)| {
+            crate::cap::object_identity(*h)
+                .ok()
+                .map(|(k, _)| k == crate::cap::ObjectKind::Device)
+                .unwrap_or(false)
+                && crate::cap::check_rights(*h, Rights::IO).is_ok()
+        })
+    })
+    .unwrap_or(false)
+}
+
 /// Aşama 6.3: Zero-Copy L2 Frame Gönderim Köprüsü.
 #[allow(static_mut_refs)]
 fn sys_net_send_frame(buf_ptr: u64, len: u64) -> u64 {
-    if !crate::task::process::current_is_user_process() {
+    if !crate::task::process::current_is_user_process() || !current_has_device_io_cap() {
         return EACCES;
     }
     let bytes = match crate::sec_mem::copy_from_user_vec(buf_ptr, len as usize, MAX_NET_FRAME_LEN) {
@@ -912,7 +962,7 @@ fn sys_net_send_frame(buf_ptr: u64, len: u64) -> u64 {
 
 /// Aşama 6.3: Zero-Copy / Direct L2 Frame Alım Köprüsü.
 fn sys_net_recv_frame(buf_ptr: u64, max_len: u64) -> u64 {
-    if !crate::task::process::current_is_user_process() {
+    if !crate::task::process::current_is_user_process() || !current_has_device_io_cap() {
         return EACCES;
     }
     if crate::sec_mem::check_user_write_range(buf_ptr, max_len as usize).is_err() {
