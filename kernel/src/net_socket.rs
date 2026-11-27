@@ -68,9 +68,8 @@ impl SocketTable {
 
 pub static SOCKET_TABLE: Mutex<SocketTable> = Mutex::new(SocketTable::new());
 
-/// Locate a socket slot by fd. Returns its index, if any.
-fn find_slot(fd: usize) -> Option<usize> {
-    let table = SOCKET_TABLE.lock();
+/// Locate a socket slot by fd in an already-locked `SocketTable`.
+fn find_slot_locked(table: &SocketTable, fd: usize) -> Option<usize> {
     for i in 0..64 {
         if let Some(sock) = &table.sockets[i] {
             if sock.fd == fd {
@@ -79,6 +78,12 @@ fn find_slot(fd: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// Locate a socket slot by fd. Returns its index, if any.
+fn find_slot(fd: usize) -> Option<usize> {
+    let table = SOCKET_TABLE.lock();
+    find_slot_locked(&table, fd)
 }
 
 /// Create a new socket and return its fd (or 0 on failure / MAX on table full).
@@ -325,9 +330,12 @@ pub fn sys_connect(fd: u64, ip_packed: u64, port: u64) -> u64 {
     0
 }
 
+/// Maximum payload size accepted per `sys_send` syscall (64 KiB).
+const MAX_SOCKET_SEND_LEN: usize = 64 * 1024;
+
 /// SYS_SEND(12): send(fd, buf, len) -> bytes sent (UDP: len, TCP: sent count).
 pub fn sys_send(fd: u64, buf_ptr: u64, len: u64) -> u64 {
-    let data = match crate::sec_mem::validate_user_ptr(buf_ptr, len as usize) {
+    let data = match crate::sec_mem::copy_from_user_vec(buf_ptr, len as usize, MAX_SOCKET_SEND_LEN) {
         Ok(d) => d,
         Err(_) => {
             crate::serial_println!("[SOCKET] send EFAULT");
@@ -337,7 +345,7 @@ pub fn sys_send(fd: u64, buf_ptr: u64, len: u64) -> u64 {
 
     let (sock_type, local_port, remote, tcp_seq, tcp_ack, established) = {
         let table = SOCKET_TABLE.lock();
-        match find_slot(fd as usize).and_then(|i| table.sockets[i].as_ref()) {
+        match find_slot_locked(&table, fd as usize).and_then(|i| table.sockets[i].as_ref()) {
             Some(s) => (
                 s.sock_type,
                 s.local_port,
@@ -357,7 +365,7 @@ pub fn sys_send(fd: u64, buf_ptr: u64, len: u64) -> u64 {
 
     match sock_type {
         SocketType::Udp => {
-            send_udp_packet(local_port, addr, data);
+            send_udp_packet(local_port, addr, &data);
             crate::serial_println!("[SOCKET] UDP sent {} bytes (fd {})", data.len(), fd);
             data.len() as u64
         }
@@ -366,11 +374,11 @@ pub fn sys_send(fd: u64, buf_ptr: u64, len: u64) -> u64 {
                 crate::serial_println!("[SOCKET] send: TCP not established (fd {})", fd);
                 return u64::MAX;
             }
-            send_tcp_data(local_port, addr, tcp_seq, tcp_ack, data);
+            send_tcp_data(local_port, addr, tcp_seq, tcp_ack, &data);
             // Advance our send sequence by the number of payload bytes.
             let n = data.len() as u32;
             let mut table = SOCKET_TABLE.lock();
-            if let Some(i) = find_slot(fd as usize) {
+            if let Some(i) = find_slot_locked(&table, fd as usize) {
                 if let Some(sock) = &mut table.sockets[i] {
                     sock.tcp_seq = sock.tcp_seq.wrapping_add(n);
                 }
@@ -384,21 +392,32 @@ pub fn sys_send(fd: u64, buf_ptr: u64, len: u64) -> u64 {
 
 /// SYS_RECV(13): recv(fd, buf, len) -> bytes copied into buf, 0 if EAGAIN.
 pub fn sys_recv(fd: u64, buf_ptr: u64, len: u64) -> u64 {
-    let mut table = SOCKET_TABLE.lock();
-    if let Some(i) = find_slot(fd as usize) {
-        if let Some(sock) = &mut table.sockets[i] {
-            if !sock.rx_buffer.is_empty() {
-                let data = sock.rx_buffer.remove(0);
-                let n = core::cmp::min(data.len(), len as usize);
-                let out = match crate::sec_mem::validate_user_ptr_mut(buf_ptr, n) {
-                    Ok(d) => d,
-                    Err(_) => return (-14i64) as u64, // -EFAULT
-                };
-                out.copy_from_slice(&data[..n]);
-                crate::serial_println!("[SOCKET] recv {} bytes (fd {})", n, fd);
-                return n as u64;
+    let popped = {
+        let mut table = SOCKET_TABLE.lock();
+        if let Some(i) = find_slot_locked(&table, fd as usize) {
+            if let Some(sock) = &mut table.sockets[i] {
+                if !sock.rx_buffer.is_empty() {
+                    let n = core::cmp::min(sock.rx_buffer[0].len(), len as usize);
+                    if crate::sec_mem::check_user_write_range(buf_ptr, n).is_err() {
+                        return (-14i64) as u64; // -EFAULT
+                    }
+                    Some((sock.rx_buffer.remove(0), n))
+                } else {
+                    None
+                }
+            } else {
+                None
             }
+        } else {
+            None
         }
+    };
+    if let Some((data, n)) = popped {
+        if crate::sec_mem::copy_to_user(buf_ptr, &data[..n]).is_err() {
+            return (-14i64) as u64; // -EFAULT
+        }
+        crate::serial_println!("[SOCKET] recv {} bytes (fd {})", n, fd);
+        return n as u64;
     }
     0 // EAGAIN semantics: no data available
 }

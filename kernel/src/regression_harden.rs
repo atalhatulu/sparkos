@@ -548,9 +548,110 @@ fn test_abi_affinity_caperror_and_waitpid_encoding() {
     serial_println!("[REGRESSION] PASS Harden AFFINITY_ANY, CapError::to_errno_ret & SYS_WAITPID encoding");
 }
 
+fn test_smap_and_copy_user_helpers() {
+    let baseline = memory::get_memory_stats().0;
+    let smap = memory::smap_enabled();
+
+    // Outside SmapGuard, EFLAGS.AC must always be 0.
+    assert!(!crate::sec_mem::is_ac_set(), "EFLAGS.AC must be 0 outside SmapGuard");
+
+    // Verify SmapGuard toggles AC only when SMAP is active and supports nesting safely.
+    {
+        let _outer = crate::sec_mem::SmapGuard::enter();
+        assert_eq!(crate::sec_mem::is_ac_set(), smap);
+        {
+            let _inner = crate::sec_mem::SmapGuard::enter();
+            assert_eq!(crate::sec_mem::is_ac_set(), smap);
+        }
+        assert_eq!(
+            crate::sec_mem::is_ac_set(),
+            smap,
+            "dropping inner SmapGuard must preserve outer AC window"
+        );
+    }
+    assert!(!crate::sec_mem::is_ac_set(), "EFLAGS.AC must be cleared after SmapGuard drop");
+
+    // Negative paths for copy_from_user_vec and copy_to_user / copy_from_user
+    assert!(crate::sec_mem::copy_from_user_vec(0, 8, 64).is_err());
+    assert!(crate::sec_mem::copy_from_user_vec(0xFFFF_8000_0000_0000, 8, 64).is_err());
+    assert!(crate::sec_mem::copy_from_user_vec(memory::USER_ADDR_BASE, 128, 64).is_err());
+    assert!(crate::sec_mem::copy_from_user_vec(memory::USER_ADDR_BASE + 0x40_000, 8, 64).is_err());
+    assert!(crate::sec_mem::copy_from_user_vec(memory::USER_ADDR_BASE, usize::MAX, usize::MAX).is_err());
+    assert_eq!(crate::sec_mem::copy_from_user_vec(0, 0, 64), Ok(alloc::vec::Vec::new()));
+    assert!(!crate::sec_mem::is_ac_set());
+
+    // Headless CR3 with RW and RO mapped user pages
+    let cr3 = memory::clone_active_cr3().expect("harden SMAP CR3");
+    process::set_preemption_enabled(false);
+    let pid = process::create_user_process(
+        "harden-smap",
+        memory::USER_ADDR_BASE,
+        memory::USER_STACK_TOP,
+        cr3,
+        crate::gdt::GDT.1.user_code_selector.0,
+        crate::gdt::GDT.1.user_data_selector.0,
+    );
+    process::remove_process_from_ready(pid);
+    process::set_preemption_enabled(true);
+
+    let user_rw = memory::USER_ADDR_BASE + 0x20_000;
+    let user_ro = memory::USER_ADDR_BASE + 0x22_000;
+    assert!(memory::map_user_page_in_cr3(cr3, user_rw, true).is_ok());
+    assert!(memory::map_user_page_in_cr3(cr3, user_ro, false).is_ok());
+    let ro_pa = memory::translate_page_in_cr3(cr3, user_ro).expect("mapped RO page");
+    let phys_off = unsafe { crate::memory::PHYS_OFFSET };
+    unsafe {
+        let ro_base = (phys_off + ro_pa.as_u64()) as *mut u8;
+        core::ptr::copy_nonoverlapping(b"ro-ok".as_ptr(), ro_base, 5);
+    }
+
+    let (prev_frame, prev_flags) = x86_64::registers::control::Cr3::read();
+    unsafe {
+        x86_64::registers::control::Cr3::write(
+            x86_64::structures::paging::PhysFrame::containing_address(x86_64::PhysAddr::new(cr3)),
+            x86_64::registers::control::Cr3Flags::empty(),
+        );
+    }
+
+    // Roundtrip copy_to_user / copy_from_user / copy_from_user_vec on mapped RW page
+    let payload = b"smap-guard-ok";
+    assert!(crate::sec_mem::copy_to_user(user_rw, payload).is_ok());
+    let mut readback = [0u8; 13];
+    assert!(crate::sec_mem::copy_from_user(user_rw, &mut readback).is_ok());
+    assert_eq!(&readback, payload);
+    assert_eq!(
+        crate::sec_mem::copy_from_user_vec(user_rw, payload.len(), 64).as_deref(),
+        Ok(payload.as_slice())
+    );
+    assert!(crate::sec_mem::copy_from_user_vec(user_rw, payload.len(), 8).is_err());
+
+    // Read-only user page allows copy_from_user but rejects copy_to_user without faulting
+    let mut ro_buf = [0u8; 5];
+    assert!(crate::sec_mem::copy_from_user(user_ro, &mut ro_buf).is_ok());
+    assert_eq!(&ro_buf, b"ro-ok");
+    assert!(crate::sec_mem::copy_to_user(user_ro, b"nope!").is_err());
+
+    // Straddling mapped -> unmapped boundary must fail cleanly without touching unmapped memory
+    assert!(crate::sec_mem::copy_from_user_vec(user_rw + 4092, 8, 64).is_err());
+    assert!(crate::sec_mem::copy_to_user(user_rw + 4092, b"12345678").is_err());
+    assert!(!crate::sec_mem::is_ac_set(), "EFLAGS.AC leaked after copy helpers");
+
+    unsafe {
+        x86_64::registers::control::Cr3::write(prev_frame, prev_flags);
+    }
+
+    dispose_headless(pid);
+    assert_eq!(memory::get_memory_stats().0, baseline, "smap harden test leaked frames");
+    serial_println!(
+        "[REGRESSION] PASS Harden SMAP SmapGuard, copy_from_user_vec & AC=0 (smap={})",
+        smap
+    );
+}
+
 pub fn run() {
     test_caller_identity_and_dispatchers();
     test_sec_mem_page_end_cstr_and_negative_paths();
+    test_smap_and_copy_user_helpers();
     test_fd_open_close_rights_and_stdio_reservation();
     test_cow_nx_and_map_user_phys_bounds();
     test_per_process_fd_isolation_and_lseek();

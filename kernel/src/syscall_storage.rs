@@ -71,46 +71,97 @@ pub fn sys_open(path_ptr: u64, flags: u64) -> u64 {
     }
 }
 
+/// Maximum kernel staging buffer size per `sys_read` / `sys_write` chunk (64 KiB).
+const MAX_RW_CHUNK: usize = 64 * 1024;
+
 pub fn sys_read(fd: u64, buf_ptr: u64, len: u64) -> u64 {
-    // Validate the destination buffer is user-writable before writing to it.
     let len_usize = len as usize;
-    let buf = match crate::sec_mem::validate_user_ptr_mut(buf_ptr, len_usize) {
-        Ok(b) => b,
-        Err(_) => {
-            crate::serial_println!("[SYSCALL] sys_read Error: invalid buffer (EFAULT)");
-            return EFAULT_RET;
-        }
-    };
+    if crate::sec_mem::check_user_write_range(buf_ptr, len_usize).is_err() {
+        crate::serial_println!("[SYSCALL] sys_read Error: invalid buffer (EFAULT)");
+        return EFAULT_RET;
+    }
 
     let pid = crate::task::process::current_pid();
-    match crate::fd::read_for_pid(pid, fd as usize, &mut *buf) {
-        Ok(bytes_read) => bytes_read as u64,
-        Err(e) => {
-            crate::serial_println!("[SYSCALL] sys_read Error: {}", e);
-            map_fd_err(e)
+    if len_usize == 0 {
+        return match crate::fd::read_for_pid(pid, fd as usize, &mut []) {
+            Ok(bytes_read) => bytes_read as u64,
+            Err(e) => {
+                crate::serial_println!("[SYSCALL] sys_read Error: {}", e);
+                map_fd_err(e)
+            }
+        };
+    }
+
+    let mut kbuf = alloc::vec![0u8; len_usize.min(MAX_RW_CHUNK)];
+    let mut total = 0usize;
+    while total < len_usize {
+        let step = (len_usize - total).min(kbuf.len());
+        match crate::fd::read_for_pid(pid, fd as usize, &mut kbuf[..step]) {
+            Ok(0) => break,
+            Ok(n) => {
+                if crate::sec_mem::copy_to_user(buf_ptr + total as u64, &kbuf[..n]).is_err() {
+                    return if total > 0 { total as u64 } else { EFAULT_RET };
+                }
+                total += n;
+                if n < step {
+                    break;
+                }
+            }
+            Err(e) => {
+                if total > 0 {
+                    return total as u64;
+                }
+                crate::serial_println!("[SYSCALL] sys_read Error: {}", e);
+                return map_fd_err(e);
+            }
         }
     }
+    total as u64
 }
 
 pub fn sys_write(fd: u64, buf_ptr: u64, len: u64) -> u64 {
-    // Validate the source buffer is user-readable before reading it.
     let len_usize = len as usize;
-    let buf = match crate::sec_mem::validate_user_ptr(buf_ptr, len_usize) {
-        Ok(b) => b,
-        Err(_) => {
-            crate::serial_println!("[SYSCALL] sys_write Error: invalid buffer (EFAULT)");
-            return EFAULT_RET;
-        }
-    };
+    if crate::sec_mem::check_user_read_range(buf_ptr, len_usize).is_err() {
+        crate::serial_println!("[SYSCALL] sys_write Error: invalid buffer (EFAULT)");
+        return EFAULT_RET;
+    }
 
     let pid = crate::task::process::current_pid();
-    match crate::fd::write_for_pid(pid, fd as usize, buf) {
-        Ok(bytes_written) => bytes_written as u64,
-        Err(e) => {
-            crate::serial_println!("[SYSCALL] sys_write Error: {}", e);
-            map_fd_err(e)
+    if len_usize == 0 {
+        return match crate::fd::write_for_pid(pid, fd as usize, &[]) {
+            Ok(bytes_written) => bytes_written as u64,
+            Err(e) => {
+                crate::serial_println!("[SYSCALL] sys_write Error: {}", e);
+                map_fd_err(e)
+            }
+        };
+    }
+
+    let mut kbuf = alloc::vec![0u8; len_usize.min(MAX_RW_CHUNK)];
+    let mut total = 0usize;
+    while total < len_usize {
+        let step = (len_usize - total).min(kbuf.len());
+        if crate::sec_mem::copy_from_user(buf_ptr + total as u64, &mut kbuf[..step]).is_err() {
+            return if total > 0 { total as u64 } else { EFAULT_RET };
+        }
+        match crate::fd::write_for_pid(pid, fd as usize, &kbuf[..step]) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                if n < step {
+                    break;
+                }
+            }
+            Err(e) => {
+                if total > 0 {
+                    return total as u64;
+                }
+                crate::serial_println!("[SYSCALL] sys_write Error: {}", e);
+                return map_fd_err(e);
+            }
         }
     }
+    total as u64
 }
 
 pub fn sys_close(fd: u64) -> u64 {

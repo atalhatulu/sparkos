@@ -4,6 +4,16 @@ use x86_64::{
 };
 use bootloader::bootinfo::{MemoryMap, MemoryRegionType};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// Set to `true` once hardware SMAP (`CR4.SMAP`) is enabled on the CPU.
+pub static SMAP_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Returns `true` when hardware Supervisor Mode Access Prevention (SMAP) is active.
+#[inline(always)]
+pub fn smap_enabled() -> bool {
+    SMAP_ENABLED.load(Ordering::Acquire)
+}
 
 pub static mut VGA_VIRT_ADDR: u64 = 0;
 /// Physical memory mapping offset provided by the bootloader.
@@ -895,9 +905,13 @@ pub fn alloc_backbuffer(
 
 /// CPU Güvenlik Özelliklerini (SMEP/SMAP) tespit eder ve etkinleştirir.
 pub fn init_cpu_security() {
-    let res = core::arch::x86_64::__cpuid_count(7, 0);
-    let smep_supported = (res.ebx & (1 << 7)) != 0;
-    let smap_supported = (res.ebx & (1 << 20)) != 0;
+    let max_leaf = core::arch::x86_64::__cpuid(0).eax;
+    let (smep_supported, smap_supported) = if max_leaf >= 7 {
+        let res = core::arch::x86_64::__cpuid_count(7, 0);
+        ((res.ebx & (1 << 7)) != 0, (res.ebx & (1 << 20)) != 0)
+    } else {
+        (false, false)
+    };
 
     if smep_supported {
         unsafe {
@@ -912,7 +926,18 @@ pub fn init_cpu_security() {
     }
 
     if smap_supported {
-        crate::serial_println!("[INFO] SMAP supported by CPU (ready for copy_from_user/stac integration)");
+        unsafe {
+            use x86_64::registers::control::{Cr4, Cr4Flags};
+            let mut flags = Cr4::read();
+            flags.insert(Cr4Flags::SUPERVISOR_MODE_ACCESS_PREVENTION);
+            Cr4::write(flags);
+            core::arch::asm!("clac", options(nostack));
+        }
+        SMAP_ENABLED.store(true, Ordering::Release);
+        crate::serial_println!("[OK] SMAP enabled (Ring 0 user-access protection active)");
+    } else {
+        SMAP_ENABLED.store(false, Ordering::Release);
+        crate::serial_println!("[INFO] SMAP not supported by CPU (running without hardware SMAP)");
     }
 }
 

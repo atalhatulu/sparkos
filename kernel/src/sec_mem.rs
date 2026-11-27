@@ -1,19 +1,14 @@
-//! L9 Security Memory: Güvenli syscall bellek erişimi.
+//! L9 Security Memory: Güvenli syscall bellek erişimi ve SMAP koruması.
 //!
-//! Mevcut syscall.rs / syscall_storage.rs, kullanıcıdan gelen pointer'ları
-//! `core::slice::from_raw_parts` ile HİÇ doğrulamadan kullanır — bir kullanıcı
-//! process'i kernel adresini ya da null'u syscall buffer'ı olarak geçerek
-//! kernel belleğine erişebilir. Bu modül, HERMES'in syscall.rs'i bu güvenli
-//! API'ye geçirmesi için temel oluşturur:
-//!   - `validate_user_ptr`  → `Result<&[u8], &'static str>` (okuma)
-//!   - `validate_user_ptr_mut` → `Result<&mut [u8], &'static str>` (yazma)
-//!   - Her ikisi de: null'u reddeder, kernel adreslerini reddeder, ptr+len
-//!     overflow'unu reddeder ve her sayfanın USER_ACCESSIBLE olduğunu paging
-//!     üzerinden doğrular.
+//! Kullanıcı alanından gelen tüm işaretçiler sayfa tablosu üzerinden doğrulanır ve
+//! fiili okuma/yazma işlemleri yalnızca [`SmapGuard`] (`stac`/`clac`) penceresi
+//! içinde yapılır:
+//!   - `copy_from_user` / `copy_from_user_vec` → doğrulanmış kopya (okuma)
+//!   - `copy_to_user`                          → doğrulanmış kopya (yazma)
+//!   - `read_user_cstr`                        → sayfa-sayfa NUL sonlandırmalı okuma
+//!   - `check_user_read_range` / `check_user_write_range` → aralık ön-doğrulaması
 //!
-//! NOT: `gui::PHYS_OFFSET`'e ve `x86_64`'ün `VirtAddr`/`Page` API'sine dayanır
-//! (bkz. `memory.rs`'teki `active_level_4_table` — burada salt-okunur bir sayfa
-//! tablosu yürüyücüsü ile yeniden uygulanır).
+//! NOT: `memory::PHYS_OFFSET` ve `x86_64`'ün `VirtAddr`/`Page` API'sine dayanır.
 
 use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::{Page, PageTable, PageTableFlags};
@@ -119,64 +114,135 @@ fn check_user_range(ptr: u64, len: usize) -> Result<(), &'static str> {
 }
 
 // ---------------------------------------------------------------------------
+// SMAP (Supervisor Mode Access Prevention) RAII penceresi
+// ---------------------------------------------------------------------------
+
+/// `RFLAGS.AC` (bit 18) bayrağının şu anda kurulu olup olmadığını döndürür.
+#[inline(always)]
+pub fn is_ac_set() -> bool {
+    x86_64::registers::rflags::read()
+        .contains(x86_64::registers::rflags::RFlags::ALIGNMENT_CHECK)
+}
+
+/// SMAP etkin CPU'larda yalnızca kullanıcı bellek kopyalama penceresi boyunca
+/// `stac` (`AC=1`) açan ve çıkışta (erken dönüş / panik dahil) `clac` (`AC=0`)
+/// garanti eden RAII koruyucusu.
+///
+/// İç içe kullanıma güvenlidir: `enter()` sırasında `RFLAGS.AC` zaten 1 ise
+/// iç koruyucu no-op olur ve dış koruyucunun penceresini erken kapatmaz.
+pub struct SmapGuard {
+    active: bool,
+}
+
+impl SmapGuard {
+    /// Donanım SMAP etkinse ve `RFLAGS.AC` henüz 0 ise `stac` çalıştırır.
+    #[inline]
+    pub fn enter() -> Self {
+        if !crate::memory::smap_enabled() || is_ac_set() {
+            return Self { active: false };
+        }
+        unsafe {
+            core::arch::asm!("stac", options(nostack));
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        Self { active: true }
+    }
+}
+
+impl Drop for SmapGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.active {
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            if crate::memory::smap_enabled() {
+                unsafe {
+                    core::arch::asm!("clac", options(nostack));
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Genel API
 // ---------------------------------------------------------------------------
 
-/// Kullanıcı pointer'ını doğrular ve okuma için `&[u8]` dilimi döndürür.
-///
-/// Kernel adreslerini, null'u, taşan aralıkları ve user-accessible olmayan
-/// sayfaları reddeder. `len == 0` ise boş dilim döndürür (sayfa kontrolü
-/// atlanır).
-pub fn validate_user_ptr<'a>(buf_ptr: u64, len: usize) -> Result<&'a [u8], &'static str> {
+/// `[user_ptr, user_ptr + len)` aralığının kullanıcı alanından okunabilir
+/// olduğunu sayfa tablosu üzerinden doğrular (`len == 0` için geçer).
+pub fn check_user_read_range(user_ptr: u64, len: usize) -> Result<(), &'static str> {
     if len == 0 {
-        return Ok(&[]);
+        return Ok(());
     }
-    check_user_range(buf_ptr, len)?;
-    Ok(unsafe { core::slice::from_raw_parts(buf_ptr as *const u8, len) })
+    check_user_range(user_ptr, len)
 }
 
-/// Kullanıcı pointer'ını doğrular ve yazma için `&mut [u8]` dilimi döndürür.
-///
-/// `validate_user_ptr` ile aynı kontrolleri yapar ve ayrıca her sayfanın
-/// WRITABLE bayrağına sahip olduğunu doğrular.
-pub fn validate_user_ptr_mut<'a>(buf_ptr: u64, len: usize) -> Result<&'a mut [u8], &'static str> {
+/// `[user_ptr, user_ptr + len)` aralığının kullanıcı alanına yazılabilir
+/// olduğunu (`USER_ACCESSIBLE` + tüm seviyelerde `WRITABLE`) doğrular.
+pub fn check_user_write_range(user_ptr: u64, len: usize) -> Result<(), &'static str> {
     if len == 0 {
-        return Ok(&mut []);
+        return Ok(());
     }
-    check_user_range(buf_ptr, len)?;
-    let start_page = Page::containing_address(VirtAddr::new(buf_ptr));
-    let end_page = Page::containing_address(VirtAddr::new(buf_ptr + (len as u64) - 1));
+    check_user_range(user_ptr, len)?;
+    let start_page = Page::containing_address(VirtAddr::new(user_ptr));
+    let end_page = Page::containing_address(VirtAddr::new(user_ptr + (len as u64) - 1));
     for page in Page::range_inclusive(start_page, end_page) {
         if !page_is_user_writable(page) {
             return Err("page not user-writable");
         }
     }
-    Ok(unsafe { core::slice::from_raw_parts_mut(buf_ptr as *mut u8, len) })
+    Ok(())
 }
 
-/// Kullanıcı alanından `dst.len()` baytı doğrulanmış şekilde kopyalar.
+/// Kullanıcı alanından `dst.len()` baytı doğrulanmış ve SMAP-korumalı şekilde kopyalar.
 pub fn copy_from_user(user_ptr: u64, dst: &mut [u8]) -> Result<(), &'static str> {
     if dst.is_empty() {
         return Ok(());
     }
-    let src = validate_user_ptr(user_ptr, dst.len())?;
+    check_user_read_range(user_ptr, dst.len())?;
+    let _guard = SmapGuard::enter();
+    let src = unsafe { core::slice::from_raw_parts(user_ptr as *const u8, dst.len()) };
     dst.copy_from_slice(src);
     Ok(())
 }
 
-/// Çekirdek tamponundan `src.len()` baytı doğrulanmış kullanıcı adresine kopyalar.
+/// Kullanıcı alanından en fazla `max_len` baytı yeni bir `Vec<u8>` içine kopyalar.
+/// `len > max_len` ise OOM DoS'a karşı tahsisat yapmadan reddeder.
+pub fn copy_from_user_vec(
+    user_ptr: u64,
+    len: usize,
+    max_len: usize,
+) -> Result<alloc::vec::Vec<u8>, &'static str> {
+    if len > max_len {
+        return Err("buffer length exceeds maximum");
+    }
+    if len == 0 {
+        return Ok(alloc::vec::Vec::new());
+    }
+    check_user_read_range(user_ptr, len)?;
+    let mut out = alloc::vec![0u8; len];
+    {
+        let _guard = SmapGuard::enter();
+        let src = unsafe { core::slice::from_raw_parts(user_ptr as *const u8, len) };
+        out.copy_from_slice(src);
+    }
+    Ok(out)
+}
+
+/// Çekirdek tamponundan `src.len()` baytı doğrulanmış ve SMAP-korumalı kullanıcı adresine kopyalar.
 pub fn copy_to_user(user_ptr: u64, src: &[u8]) -> Result<(), &'static str> {
     if src.is_empty() {
         return Ok(());
     }
-    let dst = validate_user_ptr_mut(user_ptr, src.len())?;
+    check_user_write_range(user_ptr, src.len())?;
+    let _guard = SmapGuard::enter();
+    let dst = unsafe { core::slice::from_raw_parts_mut(user_ptr as *mut u8, src.len()) };
     dst.copy_from_slice(src);
     Ok(())
 }
 
 /// NUL sonlandırıcılı bir kullanıcı dizgesini sayfa sayfa doğrulayarak okur.
 ///
-/// `validate_user_ptr(ptr, max_len)`'den farklı olarak `max_len` baytın tamamının
+/// `check_user_read_range(ptr, max_len)`'den farklı olarak `max_len` baytın tamamının
 /// eşlenmiş olmasını gerektirmez: ilk NUL baytında durur, böylece sayfa sonuna
 /// yakın kısa dizgeler sonraki eşlenmemiş sayfa yüzünden hatalı EFAULT almaz.
 pub fn read_user_cstr(user_ptr: u64, max_len: usize) -> Result<alloc::string::String, &'static str> {
@@ -193,6 +259,7 @@ pub fn read_user_cstr(user_ptr: u64, max_len: usize) -> Result<alloc::string::St
     let mut out = alloc::vec::Vec::new();
     let mut cur = user_ptr;
     let mut bytes_read = 0usize;
+    let mut tmp = [0u8; 256];
 
     while bytes_read < max_len {
         if cur >= USER_ADDR_LIMIT {
@@ -205,15 +272,20 @@ pub fn read_user_cstr(user_ptr: u64, max_len: usize) -> Result<alloc::string::St
 
         let page_off = (cur & 0xFFF) as usize;
         let page_rem = 4096 - page_off;
-        let step = page_rem.min(max_len - bytes_read);
-        let slice = unsafe { core::slice::from_raw_parts(cur as *const u8, step) };
+        let step = page_rem.min(max_len - bytes_read).min(tmp.len());
 
-        if let Some(nul_idx) = slice.iter().position(|&b| b == 0) {
-            out.extend_from_slice(&slice[..nul_idx]);
+        {
+            let _guard = SmapGuard::enter();
+            let slice = unsafe { core::slice::from_raw_parts(cur as *const u8, step) };
+            tmp[..step].copy_from_slice(slice);
+        }
+
+        if let Some(nul_idx) = tmp[..step].iter().position(|&b| b == 0) {
+            out.extend_from_slice(&tmp[..nul_idx]);
             return alloc::string::String::from_utf8(out).map_err(|_| "invalid utf-8");
         }
 
-        out.extend_from_slice(slice);
+        out.extend_from_slice(&tmp[..step]);
         bytes_read += step;
         cur = cur.checked_add(step as u64).ok_or("address range overflow")?;
     }
@@ -222,17 +294,15 @@ pub fn read_user_cstr(user_ptr: u64, max_len: usize) -> Result<alloc::string::St
 }
 
 /// L9 demo: çeşitli pointer senaryolarının doğrulama sonuçlarını yazdırır.
-/// Pozitif durum, user.rs'in çalışma zamanında yarattığı USER_ACCESSIBLE
-/// sayfalarla syscall.rs'e entegre edilince gerçekleşir; burada güvenlik
-/// açısından kritik red senaryoları gösterilir.
 pub fn demo() {
-    crate::serial_println!("[SECMEM] -- validate_user_ptr demo --");
-    crate::serial_println!("[SECMEM] NULL                 -> {:?}", validate_user_ptr(0, 8));
-    crate::serial_println!("[SECMEM] kernel addr          -> {:?}", validate_user_ptr(0xffff_ffff_8000_0000, 8));
-    crate::serial_println!("[SECMEM] overflow (len=MAX)   -> {:?}", validate_user_ptr(0x4000, usize::MAX));
-    crate::serial_println!("[SECMEM] unmapped user addr   -> {:?}", validate_user_ptr(0x5000_0000, 8));
-    crate::serial_println!("[SECMEM] kernel-mapped 0x1000 -> {:?}", validate_user_ptr(0x1000, 8));
-    crate::serial_println!("[SECMEM] zero len (0x4000)    -> {:?}", validate_user_ptr(0x4000, 0).map(|s| s.len()));
-    crate::serial_println!("[SECMEM] NULL write           -> {:?}", validate_user_ptr_mut(0, 8));
-    crate::serial_println!("[SECMEM] unmapped write       -> {:?}", validate_user_ptr_mut(0x5000_0000, 8));
+    let mut buf = [0u8; 8];
+    crate::serial_println!("[SECMEM] -- copy_from_user / copy_to_user demo --");
+    crate::serial_println!("[SECMEM] NULL                 -> {:?}", copy_from_user(0, &mut buf));
+    crate::serial_println!("[SECMEM] kernel addr          -> {:?}", copy_from_user(0xffff_ffff_8000_0000, &mut buf));
+    crate::serial_println!("[SECMEM] overflow (len=MAX)   -> {:?}", copy_from_user_vec(0x4000, usize::MAX, usize::MAX));
+    crate::serial_println!("[SECMEM] unmapped user addr   -> {:?}", copy_from_user(0x5000_0000, &mut buf));
+    crate::serial_println!("[SECMEM] kernel-mapped 0x1000 -> {:?}", copy_from_user(0x1000, &mut buf));
+    crate::serial_println!("[SECMEM] zero len (0x4000)    -> {:?}", copy_from_user(0x4000, &mut []));
+    crate::serial_println!("[SECMEM] NULL write           -> {:?}", copy_to_user(0, &buf));
+    crate::serial_println!("[SECMEM] unmapped write       -> {:?}", copy_to_user(0x5000_0000, &buf));
 }
