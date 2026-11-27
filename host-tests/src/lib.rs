@@ -327,6 +327,10 @@ pub use elf::*;
 
 #[path = "../../kernel/src/fs.rs"]
 pub mod fs_module;
+pub use fs_module as fs;
+
+#[path = "../../kernel/src/fd.rs"]
+pub mod fd_module;
 
 #[path = "../../kernel/src/net.rs"]
 pub mod net_module;
@@ -16000,6 +16004,111 @@ pub mod browser2_tests {
         assert_eq!(taken, Some(total_dmg));
         assert_eq!(tracker.count, 0);
         assert!(!tracker.is_damaged());
+    }
+}
+
+#[cfg(test)]
+mod fd_abi_tests {
+    #[test]
+    fn test_abi_affinity_and_cap_error_errno_ret() {
+        use spark_abi::cap::CapError;
+        use spark_abi::errno::{
+            AFFINITY_ANY, EACCES_RET, EAGAIN_RET, EINVAL_RET, ENOENT_RET, ENOMEM_RET, EQUOTA_RET,
+        };
+
+        assert_eq!(AFFINITY_ANY, u32::MAX as u64);
+        assert_eq!(AFFINITY_ANY, 0xFFFF_FFFF);
+        assert!((AFFINITY_ANY as i64) >= 0);
+
+        assert_eq!(CapError::Invalid.to_errno_ret(), EINVAL_RET);
+        assert_eq!(CapError::Revoked.to_errno_ret(), EACCES_RET);
+        assert_eq!(CapError::NoRights.to_errno_ret(), EACCES_RET);
+        assert_eq!(CapError::NotFound.to_errno_ret(), ENOENT_RET);
+        assert_eq!(CapError::Exhausted.to_errno_ret(), ENOMEM_RET);
+        assert_eq!(CapError::AlreadyExists.to_errno_ret(), EAGAIN_RET);
+        assert_eq!(CapError::QuotaExceeded.to_errno_ret(), EQUOTA_RET);
+
+        for err in [
+            CapError::Invalid,
+            CapError::Revoked,
+            CapError::NoRights,
+            CapError::NotFound,
+            CapError::Exhausted,
+            CapError::AlreadyExists,
+            CapError::QuotaExceeded,
+        ] {
+            let pos = err.to_errno();
+            let neg = err.to_errno_ret();
+            assert!((neg as i64) < 0);
+            assert_eq!(-(neg as i64) as u64, pos);
+        }
+    }
+
+    #[test]
+    fn test_per_process_fd_table_isolation_and_helpers() {
+        use crate::fd_module::{
+            cleanup_process_fds, close_for_pid, has_process_fd_table, lseek_for_pid, open_for_pid,
+            process_fd_count, read_for_pid, write_for_pid, FdTable, MAX_FDS_PER_PROCESS, O_CREAT,
+            O_RDONLY, O_RDWR, O_WRONLY, SEEK_CUR, SEEK_END, SEEK_SET,
+        };
+
+        // Pure FdTable checks: 0..=2 stdio reservation & capacity exhaustion
+        let mut pure = FdTable::new();
+        assert!(pure.is_empty());
+        assert_eq!(pure.open_count(), 0);
+        for expected_fd in 3..MAX_FDS_PER_PROCESS {
+            let fd = pure.alloc_and_insert("/etc/mock", O_RDONLY, false).unwrap();
+            assert_eq!(fd, expected_fd);
+        }
+        assert!(!pure.has_free_fd());
+        assert_eq!(pure.alloc_and_insert("/etc/mock", O_RDONLY, false), Err("No free fd"));
+        assert!(pure.close(0).is_err());
+        assert!(pure.close(2).is_err());
+        assert!(pure.close(MAX_FDS_PER_PROCESS).is_err());
+        pure.close(3).unwrap();
+        assert_eq!(pure.alloc_and_insert("/etc/mock", O_RDONLY, false), Ok(3));
+
+        // Per-process FD table isolation with VFS
+        let pid_a = 900_001u64;
+        let pid_b = 900_002u64;
+        cleanup_process_fds(pid_a);
+        cleanup_process_fds(pid_b);
+
+        assert_eq!(crate::irq_mutex::irq_locks_held(), 0);
+
+        let path_a = "/host_fd_iso_a.txt";
+        let path_b = "/host_fd_iso_b.txt";
+        let fd_a = open_for_pid(pid_a, path_a, O_CREAT | O_RDWR).expect("open A");
+        let fd_a2 = open_for_pid(pid_a, path_a, O_RDONLY).expect("open A2");
+        let fd_b = open_for_pid(pid_b, path_b, O_CREAT | O_WRONLY).expect("open B");
+        assert!(fd_a >= 3 && fd_a2 >= 3 && fd_a != fd_a2);
+        assert!(fd_b >= 3);
+        assert_eq!(process_fd_count(pid_a), 2);
+        assert_eq!(process_fd_count(pid_b), 1);
+
+        assert_eq!(write_for_pid(pid_a, fd_a, b"hello-spark"), Ok(11));
+        assert_eq!(lseek_for_pid(pid_a, fd_a, 0, SEEK_SET), Ok(0));
+        let mut buf = [0u8; 16];
+        assert_eq!(read_for_pid(pid_a, fd_a, &mut buf), Ok(11));
+        assert_eq!(&buf[..11], b"hello-spark");
+        assert_eq!(lseek_for_pid(pid_a, fd_a, -5, SEEK_END), Ok(6));
+        assert_eq!(lseek_for_pid(pid_a, fd_a, 1, SEEK_CUR), Ok(7));
+        assert_eq!(read_for_pid(pid_a, fd_a, &mut buf), Ok(4));
+        assert_eq!(&buf[..4], b"park");
+
+        // Cross-process isolation & flag validation
+        assert_eq!(read_for_pid(pid_b, fd_a2, &mut buf), Err("Invalid fd"));
+        assert_eq!(close_for_pid(pid_b, fd_a2), Err("Invalid fd"));
+        assert_eq!(read_for_pid(pid_b, fd_b, &mut buf), Err("Bad fd flags for reading"));
+        assert_eq!(write_for_pid(pid_a, fd_a2, b"x"), Err("Bad fd flags for writing"));
+        assert_eq!(lseek_for_pid(pid_a, fd_a, 0, 42), Err("Invalid whence"));
+
+        close_for_pid(pid_b, fd_b).unwrap();
+        assert!(!has_process_fd_table(pid_b));
+        cleanup_process_fds(pid_a);
+        assert!(!has_process_fd_table(pid_a));
+        assert_eq!(process_fd_count(pid_a), 0);
+        assert_eq!(crate::irq_mutex::irq_locks_held(), 0);
     }
 }
 

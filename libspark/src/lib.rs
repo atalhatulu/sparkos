@@ -27,6 +27,7 @@ pub mod lib_userspace;
 // -----------------------------------------------------------------------------
 
 pub use spark_abi::syscall::*;
+pub use spark_abi::errno::AFFINITY_ANY;
 pub use spark_abi::cap::{CapError, CapHandle, ObjectKind, Rights};
 pub use spark_abi::ipc::{CapMessage, TransferMode, SERVICE_DEVICE_FD};
 
@@ -198,6 +199,47 @@ pub mod process {
         let ret = unsafe { raw_syscall2(SYS_SIGPROCMASK, how as u64, mask as u64) as i64 };
         if ret >= 0 {
             Ok(ret as u32)
+        } else {
+            Err(ErrorCode::from_i64(ret))
+        }
+    }
+
+    /// Sürecin CPU çekirdeği yakınlığını (affinity) okur (`None` = herhangi bir CPU)
+    pub fn get_affinity(pid: u64) -> Result<Option<u32>, ErrorCode> {
+        let ret = unsafe { raw_syscall1(SYS_GETAFFINITY, pid) as i64 };
+        if ret >= 0 {
+            let val = ret as u64;
+            if val == AFFINITY_ANY {
+                Ok(None)
+            } else if let Ok(cpu) = u32::try_from(val) {
+                Ok(Some(cpu))
+            } else {
+                Err(ErrorCode::Invalid)
+            }
+        } else if ret == spark_abi::errno::ESRCH_RET as i64 {
+            Err(ErrorCode::NotFound)
+        } else {
+            Err(ErrorCode::from_i64(ret))
+        }
+    }
+
+    /// Sürecin CPU çekirdeği yakınlığını (affinity) ayarlar (`None` = herhangi bir CPU)
+    pub fn set_affinity(pid: u64, cpu: Option<u32>) -> Result<(), ErrorCode> {
+        let arg = match cpu {
+            Some(c) => {
+                let c_u64 = c as u64;
+                if c_u64 == AFFINITY_ANY {
+                    return Err(ErrorCode::Invalid);
+                }
+                c_u64
+            }
+            None => AFFINITY_ANY,
+        };
+        let ret = unsafe { raw_syscall2(SYS_SETAFFINITY, pid, arg) as i64 };
+        if ret == 0 {
+            Ok(())
+        } else if ret == spark_abi::errno::ESRCH_RET as i64 {
+            Err(ErrorCode::NotFound)
         } else {
             Err(ErrorCode::from_i64(ret))
         }

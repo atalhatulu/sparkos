@@ -1,4 +1,3 @@
-use crate::fd::FD_TABLE;
 use spark_abi::errno::{EACCES_RET, EBADF_RET, EFAULT_RET, EINVAL_RET, EIO_RET, ENOENT_RET, ENOMEM_RET};
 
 pub const SYS_OPEN: u64 = 2;
@@ -21,7 +20,7 @@ fn read_path_cstr(path_ptr: u64) -> Result<alloc::string::String, u64> {
 
 fn map_fd_err(e: &'static str) -> u64 {
     match e {
-        "No free fd" => ENOMEM_RET,
+        "No free fd" | "Too many open process tables" => ENOMEM_RET,
         "File not found" => ENOENT_RET,
         "Invalid fd" | "Bad fd flags for reading" | "Bad fd flags for writing" => EBADF_RET,
         "Invalid whence" | "Invalid offset" => EINVAL_RET,
@@ -38,7 +37,8 @@ pub fn sys_open(path_ptr: u64, flags: u64) -> u64 {
         }
     };
 
-    match FD_TABLE.lock().open(&path, flags as u32) {
+    let pid = crate::task::process::current_pid();
+    match crate::fd::open_for_pid(pid, &path, flags as u32) {
         Ok(fd) => {
             // Asama 2 (B2 provision): başarılı açılan her fd için capability
             // kaydı oluştur ve aktif process'in cap_table'ına ekle.
@@ -46,7 +46,7 @@ pub fn sys_open(path_ptr: u64, flags: u64) -> u64 {
             let cap = match crate::cap::create_object(crate::cap::ObjectKind::Fd) {
                 Ok(c) => c,
                 Err(_) => {
-                    let _ = FD_TABLE.lock().close(fd);
+                    let _ = crate::fd::close_for_pid(pid, fd);
                     return ENOMEM_RET;
                 }
             };
@@ -55,7 +55,7 @@ pub fn sys_open(path_ptr: u64, flags: u64) -> u64 {
                 | crate::cap::Rights::DESTROY;
             if let Err(e) = crate::syscall_cap::add_fd_to_current(fd as u32, cap, rights) {
                 let _ = crate::cap::close(cap);
-                let _ = FD_TABLE.lock().close(fd);
+                let _ = crate::fd::close_for_pid(pid, fd);
                 return match e {
                     crate::cap::CapError::Exhausted => ENOMEM_RET,
                     crate::cap::CapError::NotFound => EBADF_RET,
@@ -82,7 +82,8 @@ pub fn sys_read(fd: u64, buf_ptr: u64, len: u64) -> u64 {
         }
     };
 
-    match FD_TABLE.lock().read(fd as usize, &mut *buf) {
+    let pid = crate::task::process::current_pid();
+    match crate::fd::read_for_pid(pid, fd as usize, &mut *buf) {
         Ok(bytes_read) => bytes_read as u64,
         Err(e) => {
             crate::serial_println!("[SYSCALL] sys_read Error: {}", e);
@@ -102,7 +103,8 @@ pub fn sys_write(fd: u64, buf_ptr: u64, len: u64) -> u64 {
         }
     };
 
-    match FD_TABLE.lock().write(fd as usize, buf) {
+    let pid = crate::task::process::current_pid();
+    match crate::fd::write_for_pid(pid, fd as usize, buf) {
         Ok(bytes_written) => bytes_written as u64,
         Err(e) => {
             crate::serial_println!("[SYSCALL] sys_write Error: {}", e);
@@ -113,10 +115,11 @@ pub fn sys_write(fd: u64, buf_ptr: u64, len: u64) -> u64 {
 
 pub fn sys_close(fd: u64) -> u64 {
     // Asama 2 (G1): capability kaydını önce cap_table'dan kaldır (entry leak
-    // olmasın). FD_TABLE kapatılmadan önce close_fd yapılır ki handle release
+    // olmasın). Per-process FD tablosu kapatılmadan önce close_fd yapılır ki handle release
     // edilsin.
+    let pid = crate::task::process::current_pid();
     let _ = crate::syscall_cap::remove_fd_from_current(fd as u32);
-    match FD_TABLE.lock().close(fd as usize) {
+    match crate::fd::close_for_pid(pid, fd as usize) {
         Ok(_) => 0,
         Err(e) => {
             crate::serial_println!("[SYSCALL] sys_close Error: {}", e);
@@ -126,7 +129,8 @@ pub fn sys_close(fd: u64) -> u64 {
 }
 
 pub fn sys_lseek(fd: u64, offset: i64, whence: u64) -> u64 {
-    match FD_TABLE.lock().lseek(fd as usize, offset as isize, whence as u32) {
+    let pid = crate::task::process::current_pid();
+    match crate::fd::lseek_for_pid(pid, fd as usize, offset as isize, whence as u32) {
         Ok(new_offset) => new_offset as u64,
         Err(e) => {
             crate::serial_println!("[SYSCALL] sys_lseek Error: {}", e);

@@ -98,9 +98,19 @@ fn test_caller_identity_and_dispatchers() {
         spark_abi::errno::EPERM as u32
     );
 
+    // Verify destroy_window cleans up per-process FDs for the terminated owner
+    let wm_fd = crate::fd::open_for_pid(owner_pid, "/etc/hostname", crate::fd::O_RDONLY)
+        .expect("open fd for wm owner_pid");
+    assert!(wm_fd >= 3);
+    assert!(crate::fd::has_process_fd_table(owner_pid));
+
     // Cleanup by real owner
     req_dest.client_pid = owner_pid;
     assert!(dispatch_compositor_request_for_caller(owner_pid, &req_dest).is_ok());
+    assert!(
+        !crate::fd::has_process_fd_table(owner_pid),
+        "destroy_window must clean up terminated process FDs"
+    );
 
     // Ensure non-existent destroy returns ENOENT
     assert_eq!(
@@ -348,9 +358,201 @@ fn test_cow_nx_and_map_user_phys_bounds() {
     serial_println!("[REGRESSION] PASS Harden CoW NO_EXECUTE & map_user_phys_range bounds");
 }
 
+fn test_per_process_fd_isolation_and_lseek() {
+    use crate::fd::{
+        cleanup_process_fds, close_for_pid, has_process_fd_table, lseek_for_pid, open_for_pid,
+        process_fd_count, read_for_pid, write_for_pid, O_RDONLY, SEEK_CUR, SEEK_END, SEEK_SET,
+    };
+
+    let pid_a = 0x1001_0001u64;
+    let pid_b = 0x1001_0002u64;
+    cleanup_process_fds(pid_a);
+    cleanup_process_fds(pid_b);
+
+    assert_eq!(crate::irq_mutex::irq_locks_held(), 0);
+    assert!(x86_64::instructions::interrupts::are_enabled());
+
+    let fd_a1 = open_for_pid(pid_a, "/etc/hostname", O_RDONLY).expect("pid_a open hostname");
+    let fd_a2 = open_for_pid(pid_a, "/bin/hello", O_RDONLY).expect("pid_a open /bin/hello");
+    let fd_b1 = open_for_pid(pid_b, "/etc/version", O_RDONLY).expect("pid_b open version");
+    assert!(fd_a1 >= 3 && fd_a2 >= 3 && fd_a1 != fd_a2);
+    assert!(fd_b1 >= 3);
+    assert_eq!(process_fd_count(pid_a), 2);
+    assert_eq!(process_fd_count(pid_b), 1);
+
+    // Cross-process isolation: pid_b cannot access or close pid_a's exclusive fd_a2
+    let mut tmp = [0u8; 32];
+    assert!(read_for_pid(pid_b, fd_a2, &mut tmp).is_err());
+    assert!(write_for_pid(pid_b, fd_a2, b"x").is_err());
+    assert!(lseek_for_pid(pid_b, fd_a2, 0, SEEK_SET).is_err());
+    assert!(close_for_pid(pid_b, fd_a2).is_err());
+
+    // Even with matching numeric fd (3), each process has isolated path and offset
+    let n_a = read_for_pid(pid_a, fd_a1, &mut tmp).expect("pid_a read hostname");
+    assert_eq!(&tmp[..n_a], b"sparkos\n");
+    let mut tmp_b = [0u8; 32];
+    let n_b = read_for_pid(pid_b, fd_b1, &mut tmp_b).expect("pid_b read version");
+    assert_eq!(&tmp_b[..n_b], b"0.1.0-distro\n");
+
+    // lseek + O_RDONLY write rejection + seeded binary ELF read
+    assert_eq!(lseek_for_pid(pid_a, fd_a1, 0, SEEK_SET), Ok(0));
+    assert_eq!(lseek_for_pid(pid_a, fd_a1, 2, SEEK_CUR), Ok(2));
+    let n_tail = read_for_pid(pid_a, fd_a1, &mut tmp).expect("pid_a tail read");
+    assert_eq!(&tmp[..n_tail], b"arkos\n");
+    assert_eq!(lseek_for_pid(pid_a, fd_a1, 0, SEEK_END), Ok(8));
+    assert!(lseek_for_pid(pid_a, fd_a1, 0, 99).is_err());
+    assert!(lseek_for_pid(pid_a, fd_a1, -1, SEEK_SET).is_err());
+    assert!(write_for_pid(pid_a, fd_a1, b"nope").is_err());
+
+    let mut elf_hdr = [0u8; 4];
+    assert_eq!(read_for_pid(pid_a, fd_a2, &mut elf_hdr), Ok(4));
+    assert_eq!(&elf_hdr, b"\x7fELF");
+    assert!(lseek_for_pid(pid_a, fd_a2, 0, SEEK_END).expect("seeded size") > 4);
+
+    // Close last fd for pid_b drops its table entry; cleanup_process_fds clears pid_a completely
+    close_for_pid(pid_b, fd_b1).expect("close pid_b fd_b1");
+    assert!(!has_process_fd_table(pid_b));
+    assert_eq!(process_fd_count(pid_b), 0);
+
+    cleanup_process_fds(pid_a);
+    assert!(!has_process_fd_table(pid_a));
+    assert_eq!(process_fd_count(pid_a), 0);
+    assert!(read_for_pid(pid_a, fd_a1, &mut tmp).is_err());
+    assert!(close_for_pid(pid_a, fd_a1).is_err());
+
+    assert_eq!(crate::irq_mutex::irq_locks_held(), 0);
+    assert!(x86_64::instructions::interrupts::are_enabled());
+    serial_println!("[REGRESSION] PASS Harden per-process FD isolation, lseek and cleanup");
+}
+
+fn test_abi_affinity_caperror_and_waitpid_encoding() {
+    use spark_abi::cap::CapError;
+    use spark_abi::errno::{
+        AFFINITY_ANY, EACCES_RET, EAGAIN_RET, EINVAL_RET, ENOENT_RET, ENOMEM_RET, EQUOTA_RET,
+        ESRCH_RET,
+    };
+    use spark_abi::{SYS_GETAFFINITY, SYS_SETAFFINITY, SYS_WAITPID};
+
+    // 1. AFFINITY_ANY and CapError::to_errno_ret() ABI checks
+    assert_eq!(AFFINITY_ANY, u32::MAX as u64);
+    assert!((AFFINITY_ANY as i64) >= 0, "AFFINITY_ANY must have bit 63 == 0");
+
+    assert_eq!(CapError::Invalid.to_errno(), spark_abi::errno::EINVAL);
+    assert_eq!(CapError::Invalid.to_errno_ret(), EINVAL_RET);
+    assert_eq!(CapError::Revoked.to_errno_ret(), EACCES_RET);
+    assert_eq!(CapError::NoRights.to_errno_ret(), EACCES_RET);
+    assert_eq!(CapError::NotFound.to_errno_ret(), ENOENT_RET);
+    assert_eq!(CapError::Exhausted.to_errno_ret(), ENOMEM_RET);
+    assert_eq!(CapError::AlreadyExists.to_errno_ret(), EAGAIN_RET);
+    assert_eq!(CapError::QuotaExceeded.to_errno_ret(), EQUOTA_RET);
+    for err in [
+        CapError::Invalid,
+        CapError::Revoked,
+        CapError::NoRights,
+        CapError::NotFound,
+        CapError::Exhausted,
+        CapError::AlreadyExists,
+        CapError::QuotaExceeded,
+    ] {
+        assert!((err.to_errno_ret() as i64) < 0);
+    }
+
+    // 2. Syscall dispatcher checks for SYS_GETAFFINITY / SYS_SETAFFINITY / SYS_WAITPID
+    let baseline = memory::get_memory_stats().0;
+    let cr3 = memory::clone_active_cr3().expect("harden ABI CR3");
+    process::set_preemption_enabled(false);
+    let pid = process::create_user_process(
+        "harden-abi",
+        memory::USER_ADDR_BASE,
+        memory::USER_STACK_TOP,
+        cr3,
+        crate::gdt::GDT.1.user_code_selector.0,
+        crate::gdt::GDT.1.user_data_selector.0,
+    );
+    process::remove_process_from_ready(pid);
+    process::set_preemption_enabled(true);
+
+    // Default affinity -> AFFINITY_ANY
+    assert_eq!(
+        crate::syscall::syscall_dispatcher(SYS_GETAFFINITY, pid, 0, 0, 0, 0),
+        AFFINITY_ANY
+    );
+    // Pin to CPU 0 and read back
+    assert_eq!(
+        crate::syscall::syscall_dispatcher(SYS_SETAFFINITY, pid, 0, 0, 0, 0),
+        0
+    );
+    assert_eq!(
+        crate::syscall::syscall_dispatcher(SYS_GETAFFINITY, pid, 0, 0, 0, 0),
+        0
+    );
+    // Reset with AFFINITY_ANY
+    assert_eq!(
+        crate::syscall::syscall_dispatcher(SYS_SETAFFINITY, pid, AFFINITY_ANY, 0, 0, 0),
+        0
+    );
+    assert_eq!(
+        crate::syscall::syscall_dispatcher(SYS_GETAFFINITY, pid, 0, 0, 0, 0),
+        AFFINITY_ANY
+    );
+    // Backward-compatible u64::MAX clears affinity too
+    assert_eq!(
+        crate::syscall::syscall_dispatcher(SYS_SETAFFINITY, pid, 0, 0, 0, 0),
+        0
+    );
+    assert_eq!(
+        crate::syscall::syscall_dispatcher(SYS_SETAFFINITY, pid, u64::MAX, 0, 0, 0),
+        0
+    );
+    assert_eq!(
+        crate::syscall::syscall_dispatcher(SYS_GETAFFINITY, pid, 0, 0, 0, 0),
+        AFFINITY_ANY
+    );
+    // Invalid CPU -> EINVAL_RET; missing PID -> ESRCH_RET
+    assert_eq!(
+        crate::syscall::syscall_dispatcher(SYS_SETAFFINITY, pid, 999, 0, 0, 0),
+        EINVAL_RET
+    );
+    assert_eq!(
+        crate::syscall::syscall_dispatcher(SYS_SETAFFINITY, 0xDEAD_BEEF, 0, 0, 0, 0),
+        ESRCH_RET
+    );
+    assert_eq!(
+        crate::syscall::syscall_dispatcher(SYS_GETAFFINITY, 0xDEAD_BEEF, 0, 0, 0, 0),
+        ESRCH_RET
+    );
+
+    // SYS_WAITPID while running -> EAGAIN_RET; missing -> ENOENT_RET
+    assert_eq!(
+        crate::syscall::syscall_dispatcher(SYS_WAITPID, pid, 0, 0, 0, 0),
+        EAGAIN_RET
+    );
+    assert_eq!(
+        crate::syscall::syscall_dispatcher(SYS_WAITPID, 0xDEAD_BEEF, 0, 0, 0, 0),
+        ENOENT_RET
+    );
+
+    // SYS_WAITPID masks exit_code with 0x7FFF_FFFF so bit 63 == 0 even for u64::MAX
+    {
+        let mut sched = process::SCHEDULER.lock();
+        let proc = sched.get_process_mut(pid).expect("harden-abi process");
+        proc.exited = true;
+        proc.exit_code = u64::MAX;
+    }
+    let wait_ret = crate::syscall::syscall_dispatcher(SYS_WAITPID, pid, 0, 0, 0, 0);
+    assert_eq!(wait_ret, 0x7FFF_FFFF);
+    assert!((wait_ret as i64) >= 0, "SYS_WAITPID must clear bit 63");
+
+    dispose_headless(pid);
+    assert_eq!(memory::get_memory_stats().0, baseline, "ABI harden test leaked frames");
+    serial_println!("[REGRESSION] PASS Harden AFFINITY_ANY, CapError::to_errno_ret & SYS_WAITPID encoding");
+}
+
 pub fn run() {
     test_caller_identity_and_dispatchers();
     test_sec_mem_page_end_cstr_and_negative_paths();
     test_fd_open_close_rights_and_stdio_reservation();
     test_cow_nx_and_map_user_phys_bounds();
+    test_per_process_fd_isolation_and_lseek();
+    test_abi_affinity_caperror_and_waitpid_encoding();
 }

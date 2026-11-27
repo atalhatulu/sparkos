@@ -856,6 +856,7 @@ impl WindowManager {
             let released = crate::task::process::release_process_address_space(caller_pid);
             crate::cap::destroy_process_cspace(&mut taken_caps);
             crate::ipc::hangup_channel_for_pid(caller_pid as u32);
+            crate::fd::cleanup_process_fds(caller_pid);
             released
         } else {
             false
@@ -882,6 +883,7 @@ impl WindowManager {
 
         if purged {
             crate::task::PROCESS_LIST.lock().remove(&caller_pid);
+            crate::fd::cleanup_process_fds(caller_pid);
         }
 
         if !remaining_windows {

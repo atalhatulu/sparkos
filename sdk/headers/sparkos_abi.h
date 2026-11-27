@@ -75,4 +75,7 @@
 #define SPARK_ECONNREFUSED   -111
 #define SPARK_EQUOTA         -122
 
+/* CPU Affinity Sentinel */
+#define SPARK_AFFINITY_ANY   0xFFFFFFFFU
+
 #endif /* SPARKOS_ABI_H */
