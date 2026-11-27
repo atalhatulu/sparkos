@@ -1,0 +1,596 @@
+//! Process creation, ELF exec, Ring-3 transitions, waitpid, and process exit cleanup.
+
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
+
+use super::scheduler::{
+    arm_quantum, idle_forever, jump_to_initial, remove_process_from_ready, schedule,
+    sync_iopb_for_process_for_cpu,
+};
+use super::wait_queue::BlockReason;
+use super::{Process, ProcessState, RegisterContext, NEXT_PID, SCHEDULER, SHARED_KERNEL_CR3};
+
+pub const MAX_PROCESSES: usize = 64;
+
+pub(super) fn alloc_pid() -> u64 {
+    NEXT_PID.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(super) fn insert_process(name: &str) -> u64 {
+    let mut s = SCHEDULER.lock();
+    if s.table.len() >= MAX_PROCESSES {
+        let reaped_pids: Vec<u64> = s.table.iter()
+            .filter(|(_, p)| p.state == ProcessState::Terminated && p.reaped)
+            .map(|(&pid, _)| pid)
+            .collect();
+        for r_pid in reaped_pids {
+            s.table.remove(&r_pid);
+        }
+    }
+    let pid = alloc_pid();
+    let mut p = Process::new(name);
+    p.pid = pid;
+    p.parent_pid = s.current();
+    s.table.insert(pid, p);
+    pid
+}
+
+/// Roll back a not-yet-published GUI process when surface/window creation fails.
+pub struct PendingProcess {
+    pid: Option<u64>,
+}
+
+impl PendingProcess {
+    pub fn new(pid: u64) -> Self {
+        remove_process_from_ready(pid);
+        Self { pid: Some(pid) }
+    }
+
+    pub fn commit(mut self) {
+        if let Some(pid) = self.pid.take() {
+            let mut s = SCHEDULER.lock();
+            if let Some(p) = s.table.get_mut(&pid) {
+                p.state = ProcessState::Ready;
+                s.ready.push_back(pid);
+            }
+        }
+    }
+}
+
+impl Drop for PendingProcess {
+    fn drop(&mut self) {
+        let Some(pid) = self.pid else { return; };
+        #[cfg(feature = "legacy-desktop")]
+        crate::surface::cleanup_surfaces_for_pid(pid);
+        let _ = release_process_address_space(pid);
+        let mut sched = SCHEDULER.lock();
+        sched.ready.retain(|&x| x != pid);
+        if let Some(p) = sched.get_process_mut(pid) {
+            p.state = ProcessState::Terminated;
+            crate::cap::destroy_process_cspace(&mut p.cap_table);
+        }
+        sched.purge_pid(pid);
+        crate::task::PROCESS_LIST.lock().remove(&pid);
+    }
+}
+
+/// Trampoline run when a kernel thread first gets the CPU. Runs the current
+/// process's entry function, then terminates the process.
+pub(super) fn kernel_thread_stub() -> ! {
+    let entry = {
+        let mut s = SCHEDULER.lock();
+        match s.current().and_then(|pid| s.table.get_mut(&pid)) {
+            Some(p) => p.entry.take(),
+            None => None,
+        }
+    };
+    if let Some(e) = entry {
+        x86_64::instructions::interrupts::enable();
+        e();
+    }
+    exit_current();
+}
+
+/// Trampoline for entering a user process: goes to Ring 3; control returns to
+/// the kernel through syscall/interrupt traps.
+pub(super) fn user_process_stub() -> ! {
+    crate::serial_println!("[USER_STUB] trampoline entered!");
+    enter_user_current();
+}
+
+/// Create a kernel thread. `entry` runs on a private kernel stack once the
+/// process is scheduled; call [`exit_current`] to terminate it (or loop).
+pub fn create_kernel_process(name: &str, entry: extern "C" fn()) -> u64 {
+    let pid = insert_process(name);
+    {
+        let mut s = SCHEDULER.lock();
+        let cur = s.current();
+        let p = s.table.get_mut(&pid).unwrap();
+        p.parent_pid = cur;
+        p.entry = Some(entry);
+        p.state = ProcessState::Ready;
+        let kstack_top = (p.kernel_stack.as_ptr() as u64 + p.kernel_stack.len() as u64) & !0xFu64;
+        p.ctx = RegisterContext {
+            rbx: 0,
+            rbp: 0,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+            rsp: kstack_top - 8,
+            rip: kernel_thread_stub as *const () as usize as u64,
+            cr3: 0, // kernel threads run in the shared kernel address space
+            rflags: 0x202,
+        };
+        s.ready.push_back(pid);
+    }
+    crate::task::PROCESS_LIST.lock().insert(pid, name.to_string());
+    pid
+}
+
+/// Register a Ring-3 user process with the given entry/stack/segment context
+/// and (optionally) a dedicated CR3 address space. Enqueued ready; the
+/// scheduler `iretq`'s it into Ring 3 on first run.
+#[allow(clippy::too_many_arguments)]
+pub fn create_user_process(
+    name: &str,
+    user_rip: u64,
+    user_rsp: u64,
+    user_cr3: u64,
+    user_cs: u16,
+    user_ss: u16,
+) -> u64 {
+    create_user_process_with_caps(
+        name,
+        user_rip,
+        user_rsp,
+        user_cr3,
+        user_cs,
+        user_ss,
+        Vec::new(),
+    )
+}
+
+/// `create_user_process`'in servis-varyantı: seed'den SONRA ek capability'ler
+/// (ör. Device MANAGE handle) cap_table'a eklenir. Aşama 5.2: Ring-3 servis
+/// kendi cihaz yetkisini (SYS_IPC_BIND_IRQ device_fd) kendi fd'sinden görür.
+#[allow(clippy::too_many_arguments)]
+pub fn create_user_process_with_caps(
+    name: &str,
+    user_rip: u64,
+    user_rsp: u64,
+    user_cr3: u64,
+    user_cs: u16,
+    user_ss: u16,
+    extra_caps: Vec<(u32, crate::cap::CapHandle)>,
+) -> u64 {
+    let pid = insert_process(name);
+    {
+        let mut s = SCHEDULER.lock();
+        let p = s.table.get_mut(&pid).unwrap();
+        p.is_user = true;
+        p.state = ProcessState::Ready;
+        p.user_rip = user_rip;
+        p.user_rsp = user_rsp;
+        p.user_cr3 = user_cr3;
+        p.user_cs = user_cs;
+        p.user_ss = user_ss;
+        // Asama 2 (B1): user process doğduğu anda stdio (0/1/2) + process-exec seed'le.
+        // Aksi halde SYS_WRITE fd 1/2 dahil tüm fd syscall'lar EACCES döner (sistem kullanılamaz).
+        let _ = crate::syscall_cap::seed_new_process(&mut p.cap_table);
+        // Aşama 5.2: servise özel provision'lu capability'ler (seed'den sonra,
+        // SERVICE_DEVICE_FD fd'sinde). Ep_id slot'ları bunlarla çakışamaz.
+        p.cap_table.extend(extra_caps);
+        let kstack_top = (p.kernel_stack.as_ptr() as u64 + p.kernel_stack.len() as u64) & !0xFu64;
+        p.ctx = RegisterContext {
+            rbx: 0,
+            rbp: 0,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+            rsp: kstack_top - 8,
+            rip: user_process_stub as *const () as usize as u64,
+            cr3: 0, // kernel CR3 during trampoline; enter_user_current loads user_cr3 right before iretq
+            rflags: 0x202,
+        };
+        s.ready.push_back(pid);
+    }
+    crate::task::PROCESS_LIST.lock().insert(pid, name.to_string());
+    crate::ktrace::log_trace(crate::klog::LogLevel::Info, format_args!("PROC_SPAWN pid={} name={}", pid, name));
+    pid
+}
+
+// ---------------------------------------------------------------------------
+// User-mode transitions (Ring 3)
+// ---------------------------------------------------------------------------
+
+/// Restore a user process's saved Ring-3 context and `iretq` into it.
+/// Points TSS RSP0 at this process's private kernel stack and records the
+/// kernel continuation so the int-0x80 / sys_exit path can return here.
+/// Does not return on its own stack (control goes to Ring 3).
+fn enter_user_current() -> ! {
+    let cpu_id = crate::smp::current_cpu_id();
+    let (pid, user_rip, user_rsp, user_cr3, user_cs, user_ss, allowed_ports, kstack_top) = {
+        let mut s = SCHEDULER.lock();
+        let pid = match s.current_for_cpu(cpu_id) {
+            Some(p) => p,
+            None => idle_forever(),
+        };
+        let p = match s.table.get_mut(&pid) {
+            Some(p) => p,
+            None => idle_forever(),
+        };
+        let krsp = p.kernel_stack.as_ptr() as u64 + p.kernel_stack.len() as u64;
+        // Kernel continuation: if the user process traps/exits, the kernel
+        // returns to user_resume_trap (parked path for now).
+        p.kernel_rsp = krsp;
+        p.kernel_rip = user_resume_trap as *const () as usize as u64;
+        (
+            pid,
+            p.user_rip,
+            p.user_rsp,
+            p.user_cr3,
+            p.user_cs,
+            p.user_ss,
+            p.allowed_ports,
+            krsp,
+        )
+    };
+
+    crate::serial_println!(
+        "[USER-ENTER] pid={} cr3=0x{:x} rip=0x{:x} rsp=0x{:x} cs=0x{:x} ss=0x{:x}",
+        pid, user_cr3, user_rip, user_rsp, user_cs, user_ss
+    );
+
+    // TSS IOPB izinlerini senkronize et
+    sync_iopb_for_process_for_cpu(cpu_id, allowed_ports);
+
+    // Point RSP0 at this process's private kernel stack.
+    crate::gdt::set_tss_rsp0_for_cpu(cpu_id, kstack_top);
+
+    // Optional per-process address space switch.
+    if user_cr3 != 0 {
+        unsafe {
+            x86_64::registers::control::Cr3::write(
+                x86_64::structures::paging::PhysFrame::containing_address(
+                    x86_64::PhysAddr::new(user_cr3),
+                ),
+                x86_64::registers::control::Cr3Flags::empty(),
+            );
+        }
+    }
+
+    // Build a synthetic Ring-3 frame and iretq.
+    unsafe {
+        core::arch::asm!(
+            "mov rsp, {kstack}",
+            "push {ss}",
+            "push {rspu}",
+            "push 0x202", // Reserved bit 1 and IF; no inherited kernel status flags.
+            "push {cs}",
+            "push {ripu}",
+            "iretq",
+            kstack = in(reg) kstack_top,
+            ss = in(reg) user_ss as u64,
+            rspu = in(reg) user_rsp,
+            cs = in(reg) user_cs as u64,
+            ripu = in(reg) user_rip,
+            options(noreturn)
+        );
+    }
+}
+
+/// Fallback kernel continuation for a user process that trapped/exited.
+/// Parked at idle because, in the single-address-space model, the process is
+/// preempted/has exited.
+fn user_resume_trap() -> ! {
+    idle_forever()
+}
+
+// ---------------------------------------------------------------------------
+// Process teardown, exit & waitpid
+// ---------------------------------------------------------------------------
+
+/// Release private page tables only after switching out of the process.
+/// The PCB stays present while surface quotas are returned.
+pub fn release_process_address_space(pid: u64) -> bool {
+    #[cfg(feature = "legacy-desktop")]
+    if crate::surface::SURFACE_REGISTRY.read().iter().any(|s| s.owner_pid == pid) {
+        return false; // A failed surface unmap must retain its owner page tables.
+    }
+    let cr3 = SCHEDULER.lock().get_process(pid).map(|p| p.user_cr3).unwrap_or(0);
+    if cr3 == 0 { return true; }
+    let (cur_cr3_frame, _) = x86_64::registers::control::Cr3::read();
+    if cur_cr3_frame.start_address().as_u64() == cr3 {
+        if let Some(kcr3) = SHARED_KERNEL_CR3.get().copied() {
+            unsafe {
+                x86_64::registers::control::Cr3::write(
+                    x86_64::structures::paging::PhysFrame::containing_address(
+                        x86_64::PhysAddr::new(kcr3),
+                    ),
+                    x86_64::registers::control::Cr3Flags::empty(),
+                );
+            }
+        }
+    }
+    if let Err(e) = crate::memory::destroy_user_address_space(cr3) {
+        crate::serial_println!("[MEMORY] PID {} address-space cleanup deferred: {}", pid, e);
+        return false;
+    }
+    if let Some(p) = SCHEDULER.lock().get_process_mut(pid) {
+        p.user_cr3 = 0;
+        p.ctx.cr3 = 0;
+    }
+    true
+}
+
+/// Terminate the running process and switch to the next ready one (or idle). Never returns.
+pub fn exit_current() -> ! {
+    x86_64::instructions::interrupts::enable();
+    // 1. Immediately reload the pristine shared kernel address space so all
+    // subsequent teardown (surface cleanup, window cleanup, memory unmapping)
+    // and context switches execute in kernel CR3.
+    if let Some(kcr3) = SHARED_KERNEL_CR3.get().copied() {
+        unsafe {
+            x86_64::registers::control::Cr3::write(
+                x86_64::structures::paging::PhysFrame::containing_address(
+                    x86_64::PhysAddr::new(kcr3),
+                ),
+                x86_64::registers::control::Cr3Flags::empty(),
+            );
+        }
+    }
+
+    // Resource teardown takes its own scheduler/registry locks. Keep the PCB
+    // alive until it finishes, but never hold SCHEDULER across those calls.
+    let cpu_id = crate::smp::current_cpu_id();
+    let exiting_pid = {
+        let mut s = SCHEDULER.lock();
+        if let Some(pid) = s.current_for_cpu(cpu_id) {
+            if let Some(p) = s.table.get_mut(&pid) {
+                p.state = ProcessState::Exiting;
+            }
+            s.remove_sleep(pid);
+        }
+        s.current_for_cpu(cpu_id)
+    };
+    if let Some(pid) = exiting_pid {
+        #[cfg(feature = "legacy-desktop")]
+        {
+            // TODO(Faz5): Desktop kaynakları Ring 3 IPC ile temizlenecek.
+            crate::surface::cleanup_surfaces_for_pid(pid);
+            crate::wm::cleanup_windows_for_pid(pid);
+            crate::input::cleanup_input_for_pid(pid);
+        }
+        release_process_address_space(pid);
+        crate::ipc::hangup_channel_for_pid(pid as u32);
+        let mut caps = {
+            let mut s = SCHEDULER.lock();
+            s.table.get_mut(&pid).map(|p| core::mem::take(&mut p.cap_table)).unwrap_or_default()
+        };
+        crate::cap::destroy_process_cspace(&mut caps);
+    }
+
+    x86_64::instructions::interrupts::disable();
+    let mut killed_pid = None;
+    let mut exited_pid = None;
+    let mut next_log: Option<(bool, u64, u64, u64)> = None;
+    let next_ctx: *const RegisterContext = {
+        let mut s = SCHEDULER.lock();
+        if let Some(pid) = s.current_for_cpu(cpu_id) {
+            let (parent_pid, is_user) = if let Some(p) = s.table.get_mut(&pid) {
+                p.state = ProcessState::Terminated;
+                p.exited = true;
+                p.on_cpu = None;
+                exited_pid = Some(pid);
+                p.allowed_ports = None;
+                (p.parent_pid, p.is_user)
+            } else {
+                (None, false)
+            };
+
+            if let Some(parent_pid) = parent_pid {
+                if let Some(parent) = s.table.get_mut(&parent_pid) {
+                    let should_wake = match parent.block_reason {
+                        Some(BlockReason::WaitPid(waited_child)) => waited_child == pid,
+                        _ => parent.state == ProcessState::Blocked,
+                    };
+                    if should_wake {
+                        parent.state = ProcessState::Ready;
+                        parent.block_reason = None;
+                        s.ready.push_back(parent_pid);
+                    }
+                }
+            }
+            if !is_user {
+                killed_pid = Some(pid);
+            }
+        }
+        match s.ready.pop_front() {
+            Some(pid) => {
+                s.set_current_for_cpu(cpu_id, Some(pid));
+                if let Some(p) = s.table.get_mut(&pid) {
+                    p.state = ProcessState::Running;
+                    p.on_cpu = Some(cpu_id);
+                    p.check_stack_canary();
+                    crate::gdt::set_tss_rsp0_for_cpu(cpu_id, p.kernel_stack_top());
+                    next_log = Some((false, pid, p.ctx.rip, p.ctx.rsp));
+                }
+                let ports = s.table.get(&pid).and_then(|p| p.allowed_ports);
+                sync_iopb_for_process_for_cpu(cpu_id, ports);
+                arm_quantum();
+                &s.table[&pid].ctx as *const RegisterContext
+            }
+            None => {
+                s.set_current_for_cpu(cpu_id, None);
+                sync_iopb_for_process_for_cpu(cpu_id, None);
+                if let Some(p) = s.table.get(&0) {
+                    p.check_stack_canary();
+                    crate::gdt::set_tss_rsp0_for_cpu(cpu_id, p.kernel_stack_top());
+                    next_log = Some((true, 0, p.ctx.rip, p.ctx.rsp));
+                }
+                &s.table[&0].ctx as *const RegisterContext
+            }
+        }
+    };
+    if let Some(epid) = exited_pid {
+        crate::ktrace::log_trace(crate::klog::LogLevel::Info, format_args!("PROC_EXIT pid={}", epid));
+    }
+    if let Some((is_idle, npid, nrip, nrsp)) = next_log {
+        if is_idle {
+            crate::serial_println!("[EXIT_CURRENT] next idle pid=0 rip={:#x} rsp={:#x}", nrip, nrsp);
+        } else {
+            crate::serial_println!("[EXIT_CURRENT] next pid={} rip={:#x} rsp={:#x}", npid, nrip, nrsp);
+        }
+    }
+    if let Some(kpid) = killed_pid {
+        crate::task::KILLED_PROCESSES.lock().push(kpid);
+    }
+    jump_to_initial(next_ctx);
+}
+
+/// Wait for a child process to terminate and reap its exit status.
+pub fn waitpid(child_pid: u64) -> Result<u64, &'static str> {
+    loop {
+        let mut s = SCHEDULER.lock();
+        let curr = s.current();
+        let (is_reaped, is_term, exit_code) = {
+            let p = s.table.get(&child_pid).ok_or("Process not found")?;
+            (
+                p.state == ProcessState::Reaped || p.reaped,
+                p.state == ProcessState::Terminated || p.exited,
+                p.exit_code,
+            )
+        };
+
+        if is_reaped {
+            return Err("Already reaped");
+        }
+
+        if is_term {
+            if let Some(p) = s.table.get_mut(&child_pid) {
+                p.state = ProcessState::Reaped;
+                p.reaped = true;
+            }
+            return Ok(exit_code);
+        }
+
+        // Çocuk henüz sonlanmadı: parent'ı Blocked yap ve schedule et
+        if let Some(parent_pid) = curr {
+            crate::serial_println!("[WAITPID] child={} not term, blocking parent={} and scheduling", child_pid, parent_pid);
+            if let Some(parent) = s.table.get_mut(&parent_pid) {
+                parent.state = ProcessState::Blocked;
+                parent.block_reason = Some(BlockReason::WaitPid(child_pid));
+            }
+            if let Some(child) = s.table.get_mut(&child_pid) {
+                if child.parent_pid.is_none() {
+                    child.parent_pid = Some(parent_pid);
+                }
+            }
+            drop(s);
+            schedule();
+            crate::serial_println!("[WAITPID] parent={} resumed after schedule", parent_pid);
+        } else {
+            crate::serial_println!("[WAITPID] child={} curr is None, calling schedule", child_pid);
+            drop(s);
+            schedule();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Exec + current process introspection
+// ---------------------------------------------------------------------------
+
+/// True when the current context is a Ring-3 user process running under the
+/// preemptive scheduler (as opposed to the legacy single-app shell path).
+pub fn current_is_user_process() -> bool {
+    let s = SCHEDULER.lock();
+    match s.current() {
+        Some(p) => s.table.get(&p).map(|p| p.is_user).unwrap_or(false),
+        None => false,
+    }
+}
+
+/// Snapshot of the current running process name + pid (for diagnostics).
+pub fn current_process_info() -> Option<(u64, String)> {
+    let s = SCHEDULER.lock();
+    s.current().and_then(|pid| s.table.get(&pid)).map(|p| (p.pid, p.name.clone()))
+}
+
+/// Heap-allocation-free snapshot of the current running process pid + name
+/// in a stack `[u8; 32]` buffer (safe in exception handlers under `SCHEDULER`).
+pub fn current_process_info_noalloc() -> Option<(u64, [u8; 32], usize)> {
+    let s = SCHEDULER.lock();
+    s.current().and_then(|pid| s.table.get(&pid)).map(|p| {
+        let mut buf = [0u8; 32];
+        let bytes = p.name.as_bytes();
+        let len = bytes.len().min(buf.len());
+        buf[..len].copy_from_slice(&bytes[..len]);
+        (p.pid, buf, len)
+    })
+}
+
+/// `exec` — load an ELF into a fresh user process with its own address space.
+///
+/// Mirrors the (single-segment) load strategy of `user::exec_elf`: maps the
+/// first loadable segment at `USER_ADDR_BASE` and a stack below
+/// `USER_STACK_TOP`, all inside a freshly cloned page table so the new process
+/// gets genuine CR3 isolation. Returns the new pid.
+pub fn exec_elf_proc(name: &str, elf_bytes: &[u8]) -> Result<u64, &'static str> {
+    let elf = crate::elf::parse_elf(elf_bytes).map_err(|e| match e {
+        crate::elf::ElfError::FileTooSmall => "File too small to be ELF",
+        crate::elf::ElfError::InvalidMagic => "Invalid ELF magic",
+        crate::elf::ElfError::Not64Bit => "Not a 64-bit ELF",
+        crate::elf::ElfError::NotLittleEndian => "Not Little Endian ELF",
+        crate::elf::ElfError::NotExecutable => "Not an executable ELF",
+        crate::elf::ElfError::InvalidMachine => "Not an x86-64 ELF",
+        crate::elf::ElfError::HeadersOutOfBounds => "Program headers out of bounds",
+        crate::elf::ElfError::SegmentOutOfBounds => "Segment data out of bounds",
+        crate::elf::ElfError::InvalidSegmentBounds => "Invalid segment memory bounds",
+        crate::elf::ElfError::KernelAddressViolation => "Segment touches kernel address space",
+        crate::elf::ElfError::OverlappingSegments => "Overlapping ELF segments",
+        crate::elf::ElfError::InvalidEntryPoint => "Invalid ELF entry point",
+        crate::elf::ElfError::NoLoadableSegments => "No loadable segments found",
+        crate::elf::ElfError::ImageTooLarge => "ELF image exceeds load budget",
+        crate::elf::ElfError::OutOfMemory => "Insufficient memory for ELF image",
+    })?;
+
+    let address_space = crate::memory::AddressSpaceBuilder::new()?;
+    let cr3 = address_space.cr3();
+
+    // Multi-Segment Loading: Her PT_LOAD segmentini izole CR3 sayfa tablosuna haritala
+    for seg in &elf.segments {
+        let is_writable = (seg.flags & crate::elf::PF_W) != 0;
+        let seg_len = seg.memsz.max(1);
+        crate::memory::map_user_region_in_cr3(cr3, seg.vaddr, seg_len, is_writable)?;
+        crate::memory::write_user_region_in_cr3(cr3, seg.vaddr, &seg.data, seg_len);
+    }
+
+    let stack_base = crate::memory::USER_STACK_TOP - 4096;
+    crate::memory::map_user_region_in_cr3(cr3, stack_base, 4096, true)?;
+
+    let actual_entry = elf.entry_point;
+    let stack_top = crate::memory::USER_STACK_TOP;
+    let pid = create_user_process(
+        name,
+        actual_entry,
+        stack_top,
+        address_space.commit(),
+        crate::gdt::GDT.1.user_code_selector.0,
+        crate::gdt::GDT.1.user_data_selector.0,
+    );
+    serial_spawn("[EXEC]", pid, name);
+    Ok(pid)
+}
+
+fn serial_spawn(kind: &str, pid: u64, name: &str) {
+    crate::serial_println!(
+        "[{}] process '{}' pid={} enqueued (CR3 isolated)",
+        kind,
+        name,
+        pid
+    );
+}

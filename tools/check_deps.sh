@@ -14,7 +14,9 @@ import re
 
 GROUP_A_FILES = [
     "memory.rs", "frame_pool.rs", "allocator.rs", "interrupts.rs", "gdt.rs",
-    "task/process.rs", "task/simple_executor.rs", "task/yield_now.rs", "task/keyboard.rs", "task/mod.rs",
+    "task/process/mod.rs", "task/process/wait_queue.rs", "task/process/scheduler.rs",
+    "task/process/lifecycle.rs", "task/process/signals.rs", "task/process/stress.rs",
+    "task/simple_executor.rs", "task/yield_now.rs", "task/keyboard.rs", "task/mod.rs",
     "cap.rs", "ipc.rs", "sync.rs", "syscall.rs", "syscall_cap.rs", "syscall_storage.rs",
     "smp.rs", "acpi.rs", "iommu.rs", "dma_region.rs", "klog.rs", "panic.rs",
     "ktrace.rs", "serial.rs", "perf.rs", "perf_histogram.rs", "irq_mutex.rs",
