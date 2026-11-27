@@ -199,6 +199,8 @@ pub fn run() {
     network_service_ipc_and_socket_lifecycle_regression();
     compositor_service_ipc_and_window_lifecycle_regression();
     mem_object_lifecycle_and_refcount_regression();
+    mem_object_exit_destroy_no_leak_regression();
+    cow_fault_no_leak_and_oom_regression();
     semaphore_race_regression();
     ipc_destroy_waiter_regression();
     sleep_mutex_regression();
@@ -878,6 +880,67 @@ fn mem_object_lifecycle_and_refcount_regression() {
 
     dispose(pid);
     crate::serial_println!("[REGRESSION] PASS MemObject lifecycle, owner quota refund and mapping refcount");
+}
+
+fn mem_object_exit_destroy_no_leak_regression() {
+    use crate::mem_object::{
+        mem_create, mem_destroy, mem_map, MEM_FLAG_READ, MEM_FLAG_WRITE, MEM_OBJECT_STORE,
+    };
+
+    let baseline = memory::get_memory_stats().0;
+    let (pid, _cr3) = owner();
+
+    let handle = mem_create(4, MEM_FLAG_READ | MEM_FLAG_WRITE, pid).expect("mem_create must succeed");
+    let vaddr = 0x5000_0000u64;
+    mem_map(handle, pid, vaddr, true).expect("mem_map must succeed");
+    mem_destroy(handle, pid).expect("mem_destroy must succeed");
+
+    // SIGKILL triggers cleanup_process_resources(pid) -> mem_object::cleanup_for_pid(pid)
+    process::send_signal(pid, 9).expect("send_signal SIGKILL must succeed");
+    dispose(pid);
+
+    assert!(MEM_OBJECT_STORE.lock().is_empty(), "destroyed MemObject must be removed on exit");
+    assert_eq!(
+        memory::get_memory_stats().0,
+        baseline,
+        "MemObject mapped + mem_destroy + exit leaked physical frames"
+    );
+    crate::serial_println!("[REGRESSION] PASS MemObject mapped+destroy+exit leaks 0 frames");
+}
+
+fn cow_fault_no_leak_and_oom_regression() {
+    let baseline = memory::get_memory_stats().0;
+    let (pid_a, cr3_a) = owner();
+    let (pid_b, cr3_b) = owner();
+    let va = memory::USER_ADDR_BASE + 0x40_000;
+
+    memory::map_user_page_in_cr3(cr3_a, va, false).expect("map_user_page_in_cr3 A");
+    let old_pa = memory::translate_page_in_cr3(cr3_a, va).expect("translate old_pa");
+    memory::map_user_phys_range_in_cr3(cr3_b, va, old_pa, 1, false).expect("map shared CoW B");
+
+    memory::register_cow_page(cr3_a, va, old_pa);
+    memory::register_cow_page(cr3_b, va, old_pa);
+
+    // OOM during handle_cow_fault must preserve CoW tracking
+    memory::fail_allocation_after(0);
+    assert!(memory::handle_cow_fault(cr3_a, va).is_err(), "OOM must fail handle_cow_fault");
+    memory::fail_allocation_after(-1);
+    assert!(memory::is_cow_page(cr3_a, va), "OOM must not lose CoW tracking");
+
+    // Resolve CoW on A; old_pa stays alive for B until B exits
+    memory::handle_cow_fault(cr3_a, va).expect("handle_cow_fault A must succeed");
+    assert!(!memory::is_cow_page(cr3_a, va));
+    assert!(memory::is_cow_page(cr3_b, va));
+
+    dispose(pid_a);
+    dispose(pid_b);
+
+    assert_eq!(
+        memory::get_memory_stats().0,
+        baseline,
+        "CoW fault + exit leaked physical frames"
+    );
+    crate::serial_println!("[REGRESSION] PASS CoW fault OOM safety & 0-frame leak on exit");
 }
 
 fn semaphore_race_regression() {

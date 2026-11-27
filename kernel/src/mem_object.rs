@@ -247,3 +247,57 @@ pub fn mem_unmap(handle: CapHandle, target_pid: u64, target_vaddr: u64) -> cap::
     Ok(())
 }
 
+/// Process exit/kill cleanup: unmaps all `MemObject` mappings belonging to `pid`
+/// and frees any `destroyed` `MemObject` whose mappings drop to 0 (refunding quota/frames).
+pub fn cleanup_for_pid(pid: u64) {
+    let target_cr3 = crate::task::process::SCHEDULER
+        .lock()
+        .get_process(pid)
+        .map(|p| p.user_cr3)
+        .unwrap_or(0);
+
+    let mut unmap_ranges: Vec<(u64, usize)> = Vec::new();
+    let mut removed_objs: Vec<MemObject> = Vec::new();
+
+    {
+        let mut store = MEM_OBJECT_STORE.lock();
+        let mut to_remove: Vec<u32> = Vec::new();
+
+        for (&obj_idx, obj) in store.iter_mut() {
+            let mut removed_count = 0usize;
+            obj.mapped_vaddrs.retain(|&(p, vaddr)| {
+                if p == pid {
+                    unmap_ranges.push((vaddr, obj.pages));
+                    removed_count += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            if removed_count > 0 {
+                obj.ref_count = obj.ref_count.saturating_sub(removed_count);
+            }
+            if obj.destroyed && obj.mapped_vaddrs.is_empty() && obj.ref_count <= 1 {
+                to_remove.push(obj_idx);
+            }
+        }
+
+        for obj_idx in to_remove {
+            if let Some(obj) = store.remove(&obj_idx) {
+                removed_objs.push(obj);
+            }
+        }
+    }
+
+    if target_cr3 != 0 {
+        for (vaddr, pages) in unmap_ranges {
+            if pages > 0 {
+                let _ = crate::memory::unmap_user_phys_range_in_cr3(target_cr3, vaddr, pages as u64);
+            }
+        }
+    }
+
+    // Drop MemObjects outside MEM_OBJECT_STORE (IF=1) so Drop doesn't nest IrqMutex.
+    drop(removed_objs);
+}
+

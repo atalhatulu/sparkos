@@ -20,7 +20,7 @@ pub(super) fn alloc_pid() -> u64 {
     NEXT_PID.fetch_add(1, Ordering::Relaxed)
 }
 
-fn insert_process_locked(s: &mut Scheduler, name: &str) -> u64 {
+fn insert_process_locked(s: &mut Scheduler, name: &str) -> Result<u64, &'static str> {
     if s.ready.capacity() < s.table.len().saturating_add(MAX_PROCESSES) {
         s.ready.reserve(MAX_PROCESSES);
     }
@@ -28,24 +28,36 @@ fn insert_process_locked(s: &mut Scheduler, name: &str) -> u64 {
         let reaped_pids: Vec<u64> = s
             .table
             .iter()
-            .filter(|(_, p)| p.state == ProcessState::Terminated && p.reaped && p.on_cpu.is_none())
+            .filter(|(_, p)| {
+                matches!(
+                    p.state,
+                    ProcessState::Terminated
+                        | ProcessState::Exited
+                        | ProcessState::Crashed
+                        | ProcessState::Reaped
+                ) && p.reaped
+                    && p.on_cpu.is_none()
+            })
             .map(|(&pid, _)| pid)
             .collect();
         for r_pid in reaped_pids {
             s.table.remove(&r_pid);
         }
     }
+    if s.table.len() >= MAX_PROCESSES {
+        return Err("Max processes reached");
+    }
     let pid = alloc_pid();
     let mut p = Process::new(name);
     p.pid = pid;
     p.parent_pid = s.current();
     s.table.insert(pid, p);
-    pid
+    Ok(pid)
 }
 
 pub(super) fn insert_process(name: &str) -> u64 {
     let mut s = SCHEDULER.lock();
-    insert_process_locked(&mut s, name)
+    insert_process_locked(&mut s, name).expect("insert_process: max processes reached")
 }
 
 /// Roll back a not-yet-published GUI process when surface/window creation fails.
@@ -144,7 +156,8 @@ fn spawn_kernel_process_inner(
 ) -> u64 {
     let pid = {
         let mut s = SCHEDULER.lock();
-        let pid = insert_process_locked(&mut s, name);
+        let pid = insert_process_locked(&mut s, name)
+            .expect("spawn_kernel_process_inner: max processes reached");
         let cur = s.current();
         let p = s.table.get_mut(&pid).unwrap();
         p.parent_pid = cur;
@@ -221,7 +234,16 @@ fn try_create_user_process_with_caps_inner(
 ) -> Result<u64, &'static str> {
     let pid = {
         let mut s = SCHEDULER.lock();
-        let pid = insert_process_locked(&mut s, name);
+        let pid = match insert_process_locked(&mut s, name) {
+            Ok(pid) => pid,
+            Err(e) => {
+                drop(s);
+                for (_, cap) in extra_caps {
+                    let _ = crate::cap::close(cap);
+                }
+                return Err(e);
+            }
+        };
         let p = s.table.get_mut(&pid).unwrap();
         p.is_user = true;
         p.cpu_affinity = cpu_affinity;
@@ -449,6 +471,7 @@ pub(super) fn cleanup_process_resources(pid: u64) {
         crate::wm::cleanup_windows_for_pid(pid);
         crate::input::cleanup_input_for_pid(pid);
     }
+    crate::mem_object::cleanup_for_pid(pid);
     release_process_address_space(pid);
     crate::ipc::hangup_channel_for_pid(pid as u32);
     crate::fd::cleanup_process_fds(pid);
