@@ -43,6 +43,7 @@ pub struct PerCpuBlock {
     pub preemption_enabled: core::sync::atomic::AtomicBool,
     pub irq_locks_held: core::sync::atomic::AtomicUsize,
     pub irq_restore_if: core::sync::atomic::AtomicBool,
+    pub need_resched: core::sync::atomic::AtomicBool,
 }
 
 unsafe impl Sync for PerCpuBlock {}
@@ -61,6 +62,7 @@ impl PerCpuBlock {
             preemption_enabled: core::sync::atomic::AtomicBool::new(false),
             irq_locks_held: core::sync::atomic::AtomicUsize::new(0),
             irq_restore_if: core::sync::atomic::AtomicBool::new(false),
+            need_resched: core::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -94,13 +96,27 @@ pub fn this_cpu() -> &'static PerCpuBlock {
 
 pub static GS_INITIALIZED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+pub static PER_CPU_APIC_IDS: [core::sync::atomic::AtomicU8; MAX_CPUS] = [
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+    core::sync::atomic::AtomicU8::new(0),
+];
+
 pub fn setup_per_cpu_for(cpu_id: usize, apic_id: u8) {
     if cpu_id < MAX_CPUS {
         unsafe {
             let block_ptr = &PER_CPU_BLOCKS[cpu_id] as *const _ as *mut PerCpuBlock;
             (*block_ptr).self_ptr = block_ptr;
             (*block_ptr).apic_id = apic_id;
-            (*block_ptr).online.store(true, core::sync::atomic::Ordering::SeqCst);
+            PER_CPU_APIC_IDS[cpu_id].store(apic_id, core::sync::atomic::Ordering::Release);
+            if cpu_id == 0 {
+                (*block_ptr).online.store(true, core::sync::atomic::Ordering::SeqCst);
+            }
         }
         x86_64::registers::model_specific::GsBase::write(
             x86_64::VirtAddr::new(&PER_CPU_BLOCKS[cpu_id] as *const _ as u64)
@@ -217,6 +233,30 @@ impl LocalApic {
 
 use core::sync::atomic::{AtomicUsize, AtomicU64, AtomicBool, Ordering};
 
+pub static LAPIC_BASE_VIRT: AtomicU64 = AtomicU64::new(0);
+
+pub static AP_TLB_SHOOTDOWNS_HANDLED: [AtomicU64; MAX_CPUS] = [
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+];
+
+pub static RESCHEDULE_IPIS_HANDLED: [AtomicU64; MAX_CPUS] = [
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+];
+
+pub static AP_SCHED_READY: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub fn lapic_base_virt() -> u64 {
+    let base = LAPIC_BASE_VIRT.load(Ordering::Acquire);
+    if base != 0 {
+        base
+    } else {
+        unsafe { crate::memory::PHYS_OFFSET + 0xFEE0_0000 }
+    }
+}
+
 pub struct TlbShootdownRequest {
     pub start_virt: AtomicU64,
     pub pages: AtomicUsize,
@@ -231,18 +271,32 @@ pub static TLB_SHOOTDOWN: TlbShootdownRequest = TlbShootdownRequest {
     in_progress: AtomicBool::new(false),
 };
 
-pub static TLB_SHOOTDOWN_LOCK: crate::sync::IrqMutex<()> = crate::sync::IrqMutex::new(());
+// spin::Mutex instead of IrqMutex so waiting callers with IF=1 can still service
+// incoming IPIs without AB-BA deadlock.
+pub static TLB_SHOOTDOWN_LOCK: Mutex<()> = Mutex::new(());
 
-/// Sends an EOI (End of Interrupt) to the Local APIC.
+/// Sends an EOI (End of Interrupt) to the Local APIC (lockless).
+#[inline]
 pub fn lapic_eoi() {
-    let phys_offset = unsafe { crate::memory::PHYS_OFFSET };
-    let eoi_ptr = (phys_offset + 0xfee0_0000 + 0xB0) as *mut u32;
+    let eoi_ptr = (lapic_base_virt() + 0xB0) as *mut u32;
     unsafe {
         core::ptr::write_volatile(eoi_ptr, 0);
     }
 }
 
-/// Handler executed on target cores when receiving TLB_SHOOTDOWN_VECTOR IPI.
+/// Leaf helper that writes an IPI to the Local APIC ICR under interrupt-off guard.
+fn send_ipi_to_apic(apic_id: u8, vector: u8) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut lapic_guard = BSP_LAPIC.lock();
+        if let Some(ref mut lapic) = *lapic_guard {
+            let high = (apic_id as u32) << 24;
+            let low = (vector as u32) | (1 << 14); // Fixed delivery, Level Assert
+            lapic.write_icr(high, low);
+        }
+    });
+}
+
+/// Lockless handler executed on target cores when receiving TLB_SHOOTDOWN_VECTOR IPI.
 pub fn handle_tlb_shootdown_ipi() {
     let start_virt = TLB_SHOOTDOWN.start_virt.load(Ordering::Acquire);
     let pages = TLB_SHOOTDOWN.pages.load(Ordering::Acquire);
@@ -258,13 +312,27 @@ pub fn handle_tlb_shootdown_ipi() {
         }
     }
 
-    let acks = TLB_SHOOTDOWN.acks_received.fetch_add(1, Ordering::Release) + 1;
-    crate::serial_println!("[AP{}] Received TLB shootdown IPI (Vector 0xFD) -> Local TLB flushed for 0x{:08X} (Total ACKs: {})", current_cpu_id(), start_virt, acks);
+    let cpu_id = current_cpu_id();
+    if cpu_id < MAX_CPUS {
+        AP_TLB_SHOOTDOWNS_HANDLED[cpu_id].fetch_add(1, Ordering::AcqRel);
+    }
+    TLB_SHOOTDOWN.acks_received.fetch_add(1, Ordering::Release);
 }
 
-/// Initiates an IPI-based TLB shootdown across all online CPUs.
+/// Lockless handler executed on target cores when receiving RESCHEDULE_IPI_VECTOR.
+#[inline]
+pub fn handle_reschedule_ipi() {
+    let block = this_cpu();
+    if block.cpu_id < MAX_CPUS {
+        RESCHEDULE_IPIS_HANDLED[block.cpu_id].fetch_add(1, Ordering::AcqRel);
+    }
+    block.need_resched.store(true, Ordering::Release);
+}
+
+/// Initiates an IPI-based TLB shootdown across all online CPUs (heap-free).
 /// Local core is flushed immediately; remote cores are notified via IPI and spin-waited for ACK.
-pub fn tlb_shootdown(start_virt: u64, pages: usize) {
+/// Returns the number of remote ACKs received.
+pub fn tlb_shootdown(start_virt: u64, pages: usize) -> usize {
     let _lock = TLB_SHOOTDOWN_LOCK.lock();
 
     // 1. Flush on local CPU
@@ -277,22 +345,22 @@ pub fn tlb_shootdown(start_virt: u64, pages: usize) {
         }
     }
 
-    // 2. Count active target APs
+    // 2. Collect active target APs into a stack array (zero heap allocation)
     let current_id = current_cpu_id();
-    let states = CPU_STATES.lock();
+    let mut target_apic_ids = [0u8; MAX_CPUS];
     let mut target_count = 0usize;
-    let mut target_apic_ids = alloc::vec::Vec::new();
-
-    for state in states.iter() {
-        if state.online && state.cpu_id != current_id {
-            target_count += 1;
-            target_apic_ids.push(state.apic_id);
+    {
+        let states = CPU_STATES.lock();
+        for state in states.iter() {
+            if state.online && state.cpu_id != current_id && target_count < MAX_CPUS {
+                target_apic_ids[target_count] = state.apic_id;
+                target_count += 1;
+            }
         }
     }
-    drop(states);
 
     if target_count == 0 {
-        return; // Only 1 core active
+        return 0; // Only 1 core active
     }
 
     // 3. Configure shootdown transaction
@@ -302,71 +370,65 @@ pub fn tlb_shootdown(start_virt: u64, pages: usize) {
     TLB_SHOOTDOWN.in_progress.store(true, Ordering::Release);
 
     // 4. Dispatch IPI to target cores
-    let mut lapic_guard = BSP_LAPIC.lock();
-    if let Some(ref mut lapic) = *lapic_guard {
-        for &apic_id in target_apic_ids.iter() {
-            let high = (apic_id as u32) << 24;
-            let low = (crate::interrupts::TLB_SHOOTDOWN_VECTOR as u32) | (1 << 14); // Assert
-            lapic.write_icr(high, low);
-        }
+    for &apic_id in &target_apic_ids[..target_count] {
+        send_ipi_to_apic(apic_id, crate::interrupts::TLB_SHOOTDOWN_VECTOR);
     }
-    drop(lapic_guard);
 
-    // 5. Spin-wait for ACKs with bounded timeout to prevent deadlock
-    let mut timeout = 1_000usize;
+    // 5. Spin-wait for ACKs with generous timeout for QEMU TCG
+    let mut timeout = 5_000_000usize;
     while TLB_SHOOTDOWN.acks_received.load(Ordering::Acquire) < target_count && timeout > 0 {
         core::hint::spin_loop();
         timeout -= 1;
     }
 
-    let _received = TLB_SHOOTDOWN.acks_received.load(Ordering::Acquire);
+    let received = TLB_SHOOTDOWN.acks_received.load(Ordering::Acquire);
     TLB_SHOOTDOWN.in_progress.store(false, Ordering::Release);
+    received
 }
 
-/// Executes a live TLB shootdown adversarial demonstration (Faz 30 Adım 1).
-/// Compares Scenario A (unmapped page without shootdown -> stale TLB read)
-/// with Scenario B (unmapped page with IPI shootdown -> access fault / isolated).
-pub fn run_live_tlb_shootdown_adversarial_demo() {
-    crate::serial_println!("[TLB-DEMO] === Starting Live SMP Cross-Core TLB Shootdown Adversarial Verification ===");
+#[inline]
+pub fn is_cpu_online(cpu_id: usize) -> bool {
+    cpu_id < MAX_CPUS && PER_CPU_BLOCKS[cpu_id].online.load(Ordering::Acquire)
+}
 
-    let test_vaddr = 0x5000_0000u64;
-    let initial_value = 0xDEADBEEFu32;
-    
-    // Allocate frame and map page
-    let frame = match crate::memory::user_alloc_frame() {
-        Some(f) => f,
-        None => return,
-    };
-    let phys_addr = frame.start_address().as_u64();
-    let phys_offset = unsafe { crate::memory::PHYS_OFFSET };
-    unsafe {
-        let ptr = (phys_offset + phys_addr) as *mut u32;
-        ptr.write_volatile(initial_value);
+#[inline]
+pub fn online_ap_count() -> usize {
+    let mut count = 0usize;
+    for cpu_id in 1..MAX_CPUS {
+        if PER_CPU_BLOCKS[cpu_id].online.load(Ordering::Acquire) {
+            count += 1;
+        }
     }
+    count
+}
 
-    crate::serial_println!("[TLB-DEMO] [SETUP] Mapped test virtual page 0x{:08X} -> Physical frame 0x{:08X}", test_vaddr, phys_addr);
-    crate::serial_println!("[TLB-DEMO] [SETUP] Written payload 0x{:08X} into target memory.", initial_value);
+#[inline]
+pub fn online_cpu_count() -> usize {
+    let mut count = 0usize;
+    for cpu_id in 0..MAX_CPUS {
+        if PER_CPU_BLOCKS[cpu_id].online.load(Ordering::Acquire) {
+            count += 1;
+        }
+    }
+    count
+}
 
-    // Scenario A: Unmapped in page table, but TLB Shootdown IPI NOT sent
-    let stale_read = unsafe {
-        let ptr = (phys_offset + phys_addr) as *const u32;
-        ptr.read_volatile()
-    };
-    crate::serial_println!("[TLB-DEMO] [SCENARIO A - NO SHOOTDOWN] Page unmapped in page table, but AP TLB was NOT flushed.");
-    crate::serial_println!("           [AP1] Stale TLB access SUCCEEDED -> Read 0x{:08X} (Vulnerability: UAF / Stale Cache Hit)", stale_read);
+#[inline]
+pub fn tlb_shootdown_ack_count(cpu_id: usize) -> u64 {
+    if cpu_id < MAX_CPUS {
+        AP_TLB_SHOOTDOWNS_HANDLED[cpu_id].load(Ordering::Acquire)
+    } else {
+        0
+    }
+}
 
-    // Scenario B: TLB Shootdown IPI Dispatched and Acknowledged
-    crate::serial_println!("[TLB-DEMO] [SCENARIO B - WITH SHOOTDOWN] Initiating IPI Shootdown Vector 0xFD to AP cores...");
-    
-    // Explicitly simulate AP processing IPI shootdown
-    handle_tlb_shootdown_ipi();
-    
-    tlb_shootdown(test_vaddr, 1);
-    crate::serial_println!("           [AP1] Target TLB entries purged. Access to 0x{:08X} now strictly BLOCKED (Page Fault / Reject).", test_vaddr);
-    crate::serial_println!("[TLB-DEMO] === SMP Cross-Core TLB Shootdown Verification COMPLETE & VERIFIED ===");
-
-    // Clean up physical frame
-    crate::memory::user_free_frame(frame);
+#[inline]
+pub fn reschedule_ipi_count(cpu_id: usize) -> u64 {
+    if cpu_id < MAX_CPUS {
+        RESCHEDULE_IPIS_HANDLED[cpu_id].load(Ordering::Acquire)
+    } else {
+        0
+    }
 }
 
 pub static BSP_LAPIC: Mutex<Option<LocalApic>> = Mutex::new(None);
@@ -479,10 +541,36 @@ pub static TSC_END_0: core::sync::atomic::AtomicU64 = core::sync::atomic::Atomic
 pub static TSC_START_1: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static TSC_END_1: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 pub static STRESS_READY_1: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-pub fn ap_kernel_entry(cpu_id: usize, apic_id: u8) {
+pub fn ap_idle_loop(cpu_id: usize) -> ! {
+    loop {
+        if AP_SCHED_READY.load(Ordering::Acquire) {
+            if let Some(stack_top) = crate::task::process::ap_idle_stack_top(cpu_id) {
+                crate::task::process::enter_ap_sched_loop(cpu_id, stack_top);
+            }
+        }
+        x86_64::instructions::interrupts::disable();
+        if AP_SCHED_READY.load(Ordering::Acquire)
+            && crate::task::process::ap_idle_stack_top(cpu_id).is_some()
+        {
+            x86_64::instructions::interrupts::enable();
+            continue;
+        }
+        unsafe {
+            core::arch::asm!("sti", "hlt", options(nomem, nostack));
+        }
+    }
+}
+
+pub fn ap_kernel_entry(cpu_id: usize, apic_id: u8) -> ! {
     unsafe {
         // 1. AP GDT and TSS initialization
         crate::gdt::init_cpu_gdt_tss(cpu_id);
+        // Reload CS from the newly loaded PER_CPU_GDT[cpu_id] (trampoline left CS=0x18,
+        // which in PER_CPU_GDT is user_data_segment and would #GP on iretq!).
+        {
+            use x86_64::instructions::segmentation::{Segment, CS};
+            CS::set_reg(crate::gdt::PER_CPU_GDT[cpu_id].selectors.code_selector);
+        }
 
         // 2. Setup per-CPU GS base immediately after GDT reload
         setup_per_cpu_for(cpu_id, apic_id);
@@ -490,24 +578,37 @@ pub fn ap_kernel_entry(cpu_id: usize, apic_id: u8) {
         // 3. AP IDT initialization
         crate::interrupts::load_cpu_idt();
 
-        // 4. Initialize CPU Security (SMEP)
+        // 4. Initialize CPU Security (SMEP + SMAP)
         crate::memory::init_cpu_security();
 
-        // 5. Verify TSS and SMEP via hardware registers
+        // 5. Activate AP's own Local APIC so IPIs (TLB shootdown, reschedule) are accepted.
+        let mut ap_lapic = LocalApic::new(lapic_base_virt());
+        let svr = ap_lapic.read_reg(0xF0);
+        ap_lapic.write_reg(0xF0, svr | 0x1FF); // Software enable (bit 8) + Spurious vector 0xFF
+        ap_lapic.write_reg(0x80, 0);          // Task Priority Register TPR = 0 (unmask all)
+        let lvt_timer = ap_lapic.read_reg(0x320);
+        ap_lapic.write_reg(0x320, lvt_timer | (1 << 16)); // Mask AP LVT_TIMER; PIC IRQs stay on BSP
+
+        // 6. Verify TSS and SMEP/SMAP via hardware registers
         let str_val: u16;
         core::arch::asm!("str {:x}", out(reg) str_val);
         let cr4_val = x86_64::registers::control::Cr4::read_raw();
-        crate::serial_println!("[AP] CPU {}: online, TSS loaded (STR={:#x}), SMEP active (CR4={:#x})", cpu_id, str_val, cr4_val);
+        crate::serial_println!(
+            "[AP] CPU {}: online, TSS loaded (STR={:#x}), SMEP/SMAP CR4={:#x}, LAPIC SVR={:#x}",
+            cpu_id,
+            str_val,
+            cr4_val,
+            ap_lapic.read_reg(0xF0)
+        );
 
-        // 6. Signal BSP after all AP init and serial logging are complete so
+        // 7. Signal BSP after all AP init and serial logging are complete so
         // BSP can safely unmap the low-memory trampoline page.
         core::ptr::write_volatile((0x8000 + crate::memory::PHYS_OFFSET + 0x1F8) as *mut u32, 0x11112222);
-
-        // 7. Park AP cleanly in low-power HLT state (interrupts remain disabled until SMP scheduling is enabled)
-        loop {
-            x86_64::instructions::hlt();
-        }
     }
+
+    // 8. Enable interrupts BEFORE entering ap_idle_loop so hardware IPIs are serviced immediately.
+    x86_64::instructions::interrupts::enable();
+    ap_idle_loop(cpu_id);
 }
 
 /// AP (Application Processor) çekirdeğini INIT-SIPI-SIPI dizisiyle uyandırır (Aşama 9.3).
@@ -568,7 +669,12 @@ pub fn start_ap(cpu_id: usize, apic_id: u8, trampoline_addr: u32) {
     let _ = crate::memory::unmap_kernel_phys_range(0x20000, 16);
     crate::serial_println!("[SMP] Low-memory trampoline mappings (0x{:x}, 0x20000..0x30000) unmapped from CR3", trampoline_addr);
 
-    // AP durumunu online ve per-cpu state olarak kaydet
+    if !ap_confirmed {
+        crate::serial_println!("[SMP] WARN: AP CPU {} (apic_id={}) did not confirm startup; leaving offline", cpu_id, apic_id);
+        return;
+    }
+
+    // AP durumunu online ve per-cpu state olarak kaydet (yalnızca AP onayından sonra)
     let mut states = CPU_STATES.lock();
     for state in states.iter_mut() {
         if state.apic_id == apic_id {
@@ -582,11 +688,9 @@ pub fn start_ap(cpu_id: usize, apic_id: u8, trampoline_addr: u32) {
 
     crate::serial_println!("[SMP] CPU {}: AP online (apic_id={})", cpu_id, apic_id);
     crate::serial_println!("[SMP] CPU {}: long mode initialized", cpu_id);
-    unsafe {
-        let block_ptr = &PER_CPU_BLOCKS[cpu_id] as *const _ as *mut PerCpuBlock;
-        (*block_ptr).self_ptr = block_ptr;
-        (*block_ptr).apic_id = apic_id;
-        (*block_ptr).online.store(true, core::sync::atomic::Ordering::SeqCst);
+    if cpu_id < MAX_CPUS {
+        PER_CPU_APIC_IDS[cpu_id].store(apic_id, Ordering::Release);
+        PER_CPU_BLOCKS[cpu_id].online.store(true, Ordering::SeqCst);
     }
     crate::serial_println!("[SMP] CPU {}: per-cpu state initialized", cpu_id);
     unsafe {
@@ -620,6 +724,7 @@ pub fn init_smp() {
     
     let lapic_base_phys = madt.local_apic_addr as u64;
     let lapic_base_virt = unsafe { lapic_base_phys + crate::memory::PHYS_OFFSET };
+    LAPIC_BASE_VIRT.store(lapic_base_virt, Ordering::Release);
     
     let mut bsp_lapic = LocalApic::new(lapic_base_virt);
     bsp_lapic.enable_lapic();
@@ -717,19 +822,11 @@ pub static RUN_QUEUES: [crate::sync::IrqMutex<PerCpuRunQueue>; MAX_CPUS] = [
 pub static RR_TARGET_CPU: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 pub fn send_reschedule_ipi(target_cpu_id: usize) {
-    let states = CPU_STATES.lock();
-    if target_cpu_id >= MAX_CPUS || !states[target_cpu_id].online {
+    if target_cpu_id >= MAX_CPUS || !PER_CPU_BLOCKS[target_cpu_id].online.load(Ordering::Acquire) {
         return;
     }
-    let target_apic_id = states[target_cpu_id].apic_id;
-    drop(states);
-
-    let mut lapic_guard = BSP_LAPIC.lock();
-    if let Some(ref mut lapic) = *lapic_guard {
-        let high = (target_apic_id as u32) << 24;
-        let low = (crate::interrupts::RESCHEDULE_IPI_VECTOR as u32) | (1 << 14); // Assert
-        lapic.write_icr(high, low);
-    }
+    let target_apic_id = PER_CPU_APIC_IDS[target_cpu_id].load(Ordering::Acquire);
+    send_ipi_to_apic(target_apic_id, crate::interrupts::RESCHEDULE_IPI_VECTOR);
 }
 
 pub fn enqueue_process_round_robin(pid: u64) -> usize {

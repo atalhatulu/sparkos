@@ -205,6 +205,8 @@ pub fn run() {
     iommu_slpt_map_unmap_regression();
     sdk_userspace_slice_regression();
     ring3_service_pair_ipc_and_supervisor_regression();
+    smp_live_ipi_tlb_shootdown_regression();
+    smp_ap_pinned_execution_regression();
     crate::regression_harden::run();
 
     crate::serial_println!("[REGRESSION] ALL PASS");
@@ -1207,6 +1209,130 @@ fn ring3_service_pair_ipc_and_supervisor_regression() {
     crate::serial_println!(
         "[REGRESSION] PASS Ring-3 two-process IPC server/client, capability attenuation, and supervisor restart"
     );
+}
+
+fn smp_live_ipi_tlb_shootdown_regression() {
+    let ap_count = crate::smp::online_ap_count();
+    if ap_count >= 1 {
+        let before = crate::smp::tlb_shootdown_ack_count(1);
+        let acks = crate::smp::tlb_shootdown(memory::USER_ADDR_BASE + 0x4000, 2);
+        let after = crate::smp::tlb_shootdown_ack_count(1);
+        assert!(
+            acks >= 1,
+            "expected at least 1 real hardware TLB shootdown ACK, got {}",
+            acks
+        );
+        assert!(
+            after >= before + 1 && after >= 1,
+            "AP1 TLB shootdown IPI counter did not increment: before={}, after={}",
+            before,
+            after
+        );
+        crate::serial_println!(
+            "[REGRESSION] PASS live SMP hardware IPI TLB shootdown (online_aps={}, acks={}, ap1_handled={})",
+            ap_count,
+            acks,
+            after
+        );
+    } else {
+        assert_eq!(crate::smp::online_ap_count(), 0);
+        let acks = crate::smp::tlb_shootdown(memory::USER_ADDR_BASE + 0x4000, 2);
+        assert_eq!(acks, 0);
+        crate::serial_println!(
+            "[REGRESSION] PASS live SMP hardware IPI TLB shootdown (1-CPU fallback)"
+        );
+    }
+}
+
+static AP1_OBSERVED_CPU: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(u64::MAX);
+static AP1_OBSERVED_AFTER_SLEEP: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(u64::MAX);
+
+extern "C" fn ap1_worker_entry() {
+    let cpu_before = crate::smp::current_cpu_id() as u64;
+    AP1_OBSERVED_CPU.store(cpu_before, core::sync::atomic::Ordering::Release);
+    // Sleep briefly so the AP switches out to AP_IDLE_CTXS and is woken via
+    // cross-CPU timer wakeup + RESCHEDULE_IPI back onto the same AP core.
+    process::sleep_ms(3);
+    let cpu_after = crate::smp::current_cpu_id() as u64;
+    AP1_OBSERVED_AFTER_SLEEP.store(cpu_after, core::sync::atomic::Ordering::Release);
+}
+
+fn smp_ap_pinned_execution_regression() {
+    use core::sync::atomic::Ordering;
+    let baseline = memory::get_memory_stats().0;
+    let online_cpus = crate::smp::online_cpu_count();
+
+    AP1_OBSERVED_CPU.store(u64::MAX, Ordering::Release);
+    AP1_OBSERVED_AFTER_SLEEP.store(u64::MAX, Ordering::Release);
+
+    if online_cpus >= 2 {
+        let pid = process::create_kernel_process_pinned("ap1-worker", ap1_worker_entry, 1);
+        crate::smp::send_reschedule_ipi(1);
+        let status = process::waitpid(pid).expect("waitpid ap1-worker");
+        assert_eq!(status, 0);
+        assert!(x86_64::instructions::interrupts::are_enabled());
+        assert_eq!(AP1_OBSERVED_CPU.load(Ordering::Acquire), 1);
+        assert_eq!(AP1_OBSERVED_AFTER_SLEEP.load(Ordering::Acquire), 1);
+        assert!(crate::smp::reschedule_ipi_count(1) >= 1);
+        {
+            let s = process::SCHEDULER.lock();
+            if let Some(p) = s.get_process(pid) {
+                p.check_stack_canary();
+            }
+        }
+        assert!(process::check_ap_idle_stack_canary(1));
+        dispose(pid);
+
+        let hello = include_bytes!("../../fixtures/hello.elf");
+        let r3_pid = process::exec_elf_proc_on_cpu("ap1-ring3-hello", hello, 1)
+            .expect("exec_elf_proc_on_cpu ap1-ring3-hello");
+        let r3_status = process::waitpid(r3_pid).expect("waitpid ap1-ring3-hello");
+        assert_eq!(r3_status, 0);
+        assert!(x86_64::instructions::interrupts::are_enabled());
+        {
+            let s = process::SCHEDULER.lock();
+            if let Some(p) = s.get_process(r3_pid) {
+                p.check_stack_canary();
+            }
+        }
+        assert!(process::check_ap_idle_stack_canary(1));
+        dispose(r3_pid);
+
+        assert_eq!(
+            memory::get_memory_stats().0,
+            baseline,
+            "AP CPU 1 pinned execution leaked physical frames"
+        );
+        crate::serial_println!(
+            "[REGRESSION] PASS AP CPU 1 pinned kernel + Ring-3 execution, reschedule IPI (handled={}) and stack isolation",
+            crate::smp::reschedule_ipi_count(1)
+        );
+    } else {
+        let pid =
+            process::create_kernel_process_pinned("cpu0-worker-fallback", ap1_worker_entry, 0);
+        let status = process::waitpid(pid).expect("waitpid cpu0-worker-fallback");
+        assert_eq!(status, 0);
+        assert!(x86_64::instructions::interrupts::are_enabled());
+        assert_eq!(AP1_OBSERVED_CPU.load(Ordering::Acquire), 0);
+        assert_eq!(AP1_OBSERVED_AFTER_SLEEP.load(Ordering::Acquire), 0);
+        {
+            let s = process::SCHEDULER.lock();
+            if let Some(p) = s.get_process(pid) {
+                p.check_stack_canary();
+            }
+        }
+        dispose(pid);
+        assert_eq!(
+            memory::get_memory_stats().0,
+            baseline,
+            "1-CPU pinned fallback leaked physical frames"
+        );
+        crate::serial_println!(
+            "[REGRESSION] PASS AP CPU 1 pinned execution (1-CPU fallback)"
+        );
+    }
 }
 
 

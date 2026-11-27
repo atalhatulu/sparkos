@@ -5,11 +5,13 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use super::scheduler::{
-    arm_quantum, idle_forever, jump_to_initial, remove_process_from_ready, schedule,
-    sync_iopb_for_process_for_cpu,
+    ap_idle_ctx_ptr, ap_idle_stack_top, arm_quantum, idle_forever, jump_to_initial,
+    remove_process_from_ready, schedule, set_pending_finish_switch, sync_iopb_for_process_for_cpu,
 };
 use super::wait_queue::BlockReason;
-use super::{Process, ProcessState, RegisterContext, NEXT_PID, SCHEDULER, SHARED_KERNEL_CR3};
+use super::{
+    Process, ProcessState, RegisterContext, Scheduler, NEXT_PID, SCHEDULER, SHARED_KERNEL_CR3,
+};
 
 pub const MAX_PROCESSES: usize = 64;
 
@@ -17,10 +19,11 @@ pub(super) fn alloc_pid() -> u64 {
     NEXT_PID.fetch_add(1, Ordering::Relaxed)
 }
 
-pub(super) fn insert_process(name: &str) -> u64 {
-    let mut s = SCHEDULER.lock();
+fn insert_process_locked(s: &mut Scheduler, name: &str) -> u64 {
     if s.table.len() >= MAX_PROCESSES {
-        let reaped_pids: Vec<u64> = s.table.iter()
+        let reaped_pids: Vec<u64> = s
+            .table
+            .iter()
             .filter(|(_, p)| p.state == ProcessState::Terminated && p.reaped)
             .map(|(&pid, _)| pid)
             .collect();
@@ -34,6 +37,11 @@ pub(super) fn insert_process(name: &str) -> u64 {
     p.parent_pid = s.current();
     s.table.insert(pid, p);
     pid
+}
+
+pub(super) fn insert_process(name: &str) -> u64 {
+    let mut s = SCHEDULER.lock();
+    insert_process_locked(&mut s, name)
 }
 
 /// Roll back a not-yet-published GUI process when surface/window creation fails.
@@ -78,9 +86,11 @@ impl Drop for PendingProcess {
 /// Trampoline run when a kernel thread first gets the CPU. Runs the current
 /// process's entry function, then terminates the process.
 pub(super) fn kernel_thread_stub() -> ! {
+    let cpu_id = crate::smp::current_cpu_id();
+    super::scheduler::finish_switch_for_cpu(cpu_id);
     let entry = {
         let mut s = SCHEDULER.lock();
-        match s.current().and_then(|pid| s.table.get_mut(&pid)) {
+        match s.current_for_cpu(cpu_id).and_then(|pid| s.table.get_mut(&pid)) {
             Some(p) => p.entry.take(),
             None => None,
         }
@@ -95,20 +105,46 @@ pub(super) fn kernel_thread_stub() -> ! {
 /// Trampoline for entering a user process: goes to Ring 3; control returns to
 /// the kernel through syscall/interrupt traps.
 pub(super) fn user_process_stub() -> ! {
+    let cpu_id = crate::smp::current_cpu_id();
+    super::scheduler::finish_switch_for_cpu(cpu_id);
+    x86_64::instructions::interrupts::enable();
     crate::serial_println!("[USER_STUB] trampoline entered!");
     enter_user_current();
 }
 
-/// Create a kernel thread. `entry` runs on a private kernel stack once the
-/// process is scheduled; call [`exit_current`] to terminate it (or loop).
-pub fn create_kernel_process(name: &str, entry: extern "C" fn()) -> u64 {
-    let pid = insert_process(name);
-    {
+#[inline]
+fn resolve_target_cpu(cpu_id: usize) -> usize {
+    if cpu_id < crate::gdt::MAX_CPUS && (cpu_id == 0 || crate::smp::is_cpu_online(cpu_id)) {
+        cpu_id
+    } else {
+        0
+    }
+}
+
+fn notify_pinned_cpu_if_remote(cpu_affinity: Option<usize>) {
+    if let Some(target_cpu) = cpu_affinity {
+        if target_cpu >= 1
+            && target_cpu != crate::smp::current_cpu_id()
+            && crate::smp::AP_SCHED_READY.load(Ordering::Acquire)
+        {
+            crate::smp::send_reschedule_ipi(target_cpu);
+        }
+    }
+}
+
+fn spawn_kernel_process_inner(
+    name: &str,
+    entry: extern "C" fn(),
+    cpu_affinity: Option<usize>,
+) -> u64 {
+    let pid = {
         let mut s = SCHEDULER.lock();
+        let pid = insert_process_locked(&mut s, name);
         let cur = s.current();
         let p = s.table.get_mut(&pid).unwrap();
         p.parent_pid = cur;
         p.entry = Some(entry);
+        p.cpu_affinity = cpu_affinity;
         p.state = ProcessState::Ready;
         let kstack_top = (p.kernel_stack.as_ptr() as u64 + p.kernel_stack.len() as u64) & !0xFu64;
         p.ctx = RegisterContext {
@@ -121,12 +157,27 @@ pub fn create_kernel_process(name: &str, entry: extern "C" fn()) -> u64 {
             rsp: kstack_top - 8,
             rip: kernel_thread_stub as *const () as usize as u64,
             cr3: 0, // kernel threads run in the shared kernel address space
-            rflags: 0x202,
+            rflags: 0x2,
         };
         s.ready.push_back(pid);
-    }
+        pid
+    };
     crate::task::PROCESS_LIST.lock().insert(pid, name.to_string());
+    notify_pinned_cpu_if_remote(cpu_affinity);
     pid
+}
+
+/// Create a kernel thread. `entry` runs on a private kernel stack once the
+/// process is scheduled; call [`exit_current`] to terminate it (or loop).
+pub fn create_kernel_process(name: &str, entry: extern "C" fn()) -> u64 {
+    spawn_kernel_process_inner(name, entry, None)
+}
+
+/// Atomically creates a kernel thread pinned to `cpu_id` before releasing `SCHEDULER`,
+/// ensuring BSP never steals it before affinity is set, and wakes remote AP if ready.
+pub fn create_kernel_process_pinned(name: &str, entry: extern "C" fn(), cpu_id: usize) -> u64 {
+    let target_cpu = resolve_target_cpu(cpu_id);
+    spawn_kernel_process_inner(name, entry, Some(target_cpu))
 }
 
 /// Register a Ring-3 user process with the given entry/stack/segment context
@@ -152,11 +203,8 @@ pub fn create_user_process(
     )
 }
 
-/// `create_user_process`'in servis-varyantı: seed'den SONRA ek capability'ler
-/// (ör. Device MANAGE handle) cap_table'a eklenir. Aşama 5.2: Ring-3 servis
-/// kendi cihaz yetkisini (SYS_IPC_BIND_IRQ device_fd) kendi fd'sinden görür.
 #[allow(clippy::too_many_arguments)]
-pub fn create_user_process_with_caps(
+fn create_user_process_with_caps_inner(
     name: &str,
     user_rip: u64,
     user_rsp: u64,
@@ -164,12 +212,14 @@ pub fn create_user_process_with_caps(
     user_cs: u16,
     user_ss: u16,
     extra_caps: Vec<(u32, crate::cap::CapHandle)>,
+    cpu_affinity: Option<usize>,
 ) -> u64 {
-    let pid = insert_process(name);
-    {
+    let pid = {
         let mut s = SCHEDULER.lock();
+        let pid = insert_process_locked(&mut s, name);
         let p = s.table.get_mut(&pid).unwrap();
         p.is_user = true;
+        p.cpu_affinity = cpu_affinity;
         p.state = ProcessState::Ready;
         p.user_rip = user_rip;
         p.user_rsp = user_rsp;
@@ -193,13 +243,40 @@ pub fn create_user_process_with_caps(
             rsp: kstack_top - 8,
             rip: user_process_stub as *const () as usize as u64,
             cr3: 0, // kernel CR3 during trampoline; enter_user_current loads user_cr3 right before iretq
-            rflags: 0x202,
+            rflags: 0x2,
         };
         s.ready.push_back(pid);
-    }
+        pid
+    };
     crate::task::PROCESS_LIST.lock().insert(pid, name.to_string());
     crate::ktrace::log_trace(crate::klog::LogLevel::Info, format_args!("PROC_SPAWN pid={} name={}", pid, name));
+    notify_pinned_cpu_if_remote(cpu_affinity);
     pid
+}
+
+/// `create_user_process`'in servis-varyantı: seed'den SONRA ek capability'ler
+/// (ör. Device MANAGE handle) cap_table'a eklenir. Aşama 5.2: Ring-3 servis
+/// kendi cihaz yetkisini (SYS_IPC_BIND_IRQ device_fd) kendi fd'sinden görür.
+#[allow(clippy::too_many_arguments)]
+pub fn create_user_process_with_caps(
+    name: &str,
+    user_rip: u64,
+    user_rsp: u64,
+    user_cr3: u64,
+    user_cs: u16,
+    user_ss: u16,
+    extra_caps: Vec<(u32, crate::cap::CapHandle)>,
+) -> u64 {
+    create_user_process_with_caps_inner(
+        name,
+        user_rip,
+        user_rsp,
+        user_cr3,
+        user_cs,
+        user_ss,
+        extra_caps,
+        None,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -377,8 +454,9 @@ pub fn exit_current() -> ! {
     x86_64::instructions::interrupts::disable();
     let mut killed_pid = None;
     let mut exited_pid = None;
+    let mut wake_parent_cpu: Option<usize> = None;
     let mut next_log: Option<(bool, u64, u64, u64)> = None;
-    let next_ctx: *const RegisterContext = {
+    let next_ctx_val: RegisterContext = {
         let mut s = SCHEDULER.lock();
         if let Some(pid) = s.current_for_cpu(cpu_id) {
             s.ready.retain(|&x| x != pid);
@@ -402,6 +480,11 @@ pub fn exit_current() -> ! {
                     if should_wake {
                         parent.state = ProcessState::Ready;
                         parent.block_reason = None;
+                        if let Some(aff) = parent.cpu_affinity {
+                            if aff >= 1 && aff != cpu_id {
+                                wake_parent_cpu = Some(aff);
+                            }
+                        }
                         s.ready.push_back(parent_pid);
                     }
                 }
@@ -413,7 +496,8 @@ pub fn exit_current() -> ! {
         match s.pop_next_ready(cpu_id) {
             Some(pid) => {
                 s.set_current_for_cpu(cpu_id, Some(pid));
-                if let Some(p) = s.table.get_mut(&pid) {
+                let (ctx_val, ports) = {
+                    let p = s.table.get_mut(&pid).unwrap();
                     if p.state != ProcessState::Exiting {
                         p.state = ProcessState::Running;
                     }
@@ -421,38 +505,56 @@ pub fn exit_current() -> ! {
                     p.check_stack_canary();
                     crate::gdt::set_tss_rsp0_for_cpu(cpu_id, p.kernel_stack_top());
                     next_log = Some((false, pid, p.ctx.rip, p.ctx.rsp));
-                }
-                let ports = s.table.get(&pid).and_then(|p| p.allowed_ports);
+                    (p.ctx, p.allowed_ports)
+                };
                 sync_iopb_for_process_for_cpu(cpu_id, ports);
                 arm_quantum();
-                &s.table[&pid].ctx as *const RegisterContext
+                ctx_val
             }
             None => {
-                s.set_current_for_cpu(cpu_id, None);
                 sync_iopb_for_process_for_cpu(cpu_id, None);
-                if let Some(p) = s.table.get(&0) {
-                    p.check_stack_canary();
-                    crate::gdt::set_tss_rsp0_for_cpu(cpu_id, p.kernel_stack_top());
-                    next_log = Some((true, 0, p.ctx.rip, p.ctx.rsp));
+                if cpu_id >= 1 {
+                    s.set_current_for_cpu(cpu_id, None);
+                    if let Some(top) = ap_idle_stack_top(cpu_id) {
+                        crate::gdt::set_tss_rsp0_for_cpu(cpu_id, top);
+                    }
+                    let idle_ctx = unsafe { *ap_idle_ctx_ptr(cpu_id) };
+                    next_log = Some((true, 0, idle_ctx.rip, idle_ctx.rsp));
+                    idle_ctx
+                } else {
+                    s.set_current_for_cpu(0, Some(0));
+                    if let Some(p) = s.table.get_mut(&0) {
+                        p.state = ProcessState::Running;
+                        p.on_cpu = Some(0);
+                        p.check_stack_canary();
+                        crate::gdt::set_tss_rsp0_for_cpu(0, p.kernel_stack_top());
+                        next_log = Some((true, 0, p.ctx.rip, p.ctx.rsp));
+                        p.ctx
+                    } else {
+                        RegisterContext::zeroed()
+                    }
                 }
-                &s.table[&0].ctx as *const RegisterContext
             }
         }
     };
+    if let Some(target_cpu) = wake_parent_cpu {
+        crate::smp::send_reschedule_ipi(target_cpu);
+    }
     if let Some(epid) = exited_pid {
         crate::ktrace::log_trace(crate::klog::LogLevel::Info, format_args!("PROC_EXIT pid={}", epid));
     }
     if let Some((is_idle, npid, nrip, nrsp)) = next_log {
         if is_idle {
-            crate::serial_println!("[EXIT_CURRENT] next idle pid=0 rip={:#x} rsp={:#x}", nrip, nrsp);
+            crate::serial_println!("[EXIT_CURRENT] cpu={} next idle rip={:#x} rsp={:#x}", cpu_id, nrip, nrsp);
         } else {
-            crate::serial_println!("[EXIT_CURRENT] next pid={} rip={:#x} rsp={:#x}", npid, nrip, nrsp);
+            crate::serial_println!("[EXIT_CURRENT] cpu={} next pid={} rip={:#x} rsp={:#x}", cpu_id, npid, nrip, nrsp);
         }
     }
     if let Some(kpid) = killed_pid {
         crate::task::KILLED_PROCESSES.lock().push(kpid);
     }
-    jump_to_initial(next_ctx);
+    set_pending_finish_switch(cpu_id, None);
+    jump_to_initial(&next_ctx_val);
 }
 
 /// Wait for a child process to terminate and reap its exit status.
@@ -582,7 +684,17 @@ fn load_elf_address_space(
 /// `USER_STACK_TOP`, all inside a freshly cloned page table so the new process
 /// gets genuine CR3 isolation. Returns the new pid.
 pub fn exec_elf_proc(name: &str, elf_bytes: &[u8]) -> Result<u64, &'static str> {
-    exec_elf_proc_with_caps(name, elf_bytes, Vec::new())
+    exec_elf_proc_with_caps_on_cpu(name, elf_bytes, Vec::new(), None)
+}
+
+/// Variant of [`exec_elf_proc`] that pins the spawned Ring-3 process to `cpu_id`.
+pub fn exec_elf_proc_on_cpu(
+    name: &str,
+    elf_bytes: &[u8],
+    cpu_id: usize,
+) -> Result<u64, &'static str> {
+    let target_cpu = resolve_target_cpu(cpu_id);
+    exec_elf_proc_with_caps_on_cpu(name, elf_bytes, Vec::new(), Some(target_cpu))
 }
 
 /// Variant of [`exec_elf_proc`] that provisions attenuated capabilities into
@@ -591,6 +703,15 @@ pub fn exec_elf_proc_with_caps(
     name: &str,
     elf_bytes: &[u8],
     extra_caps: Vec<(u32, crate::cap::CapHandle)>,
+) -> Result<u64, &'static str> {
+    exec_elf_proc_with_caps_on_cpu(name, elf_bytes, extra_caps, None)
+}
+
+fn exec_elf_proc_with_caps_on_cpu(
+    name: &str,
+    elf_bytes: &[u8],
+    extra_caps: Vec<(u32, crate::cap::CapHandle)>,
+    cpu_affinity: Option<usize>,
 ) -> Result<u64, &'static str> {
     let (actual_entry, address_space) = match load_elf_address_space(elf_bytes) {
         Ok(loaded) => loaded,
@@ -603,7 +724,7 @@ pub fn exec_elf_proc_with_caps(
     };
 
     let stack_top = crate::memory::USER_STACK_TOP;
-    let pid = create_user_process_with_caps(
+    let pid = create_user_process_with_caps_inner(
         name,
         actual_entry,
         stack_top,
@@ -611,6 +732,7 @@ pub fn exec_elf_proc_with_caps(
         crate::gdt::GDT.1.user_code_selector.0,
         crate::gdt::GDT.1.user_data_selector.0,
         extra_caps,
+        cpu_affinity,
     );
     serial_spawn("[EXEC]", pid, name);
     Ok(pid)

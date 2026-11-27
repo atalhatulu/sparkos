@@ -127,8 +127,8 @@ pub struct RegisterContext {
     pub rflags: u64,
 }
 
-impl Default for RegisterContext {
-    fn default() -> Self {
+impl RegisterContext {
+    pub const fn zeroed() -> Self {
         Self {
             rbx: 0,
             rbp: 0,
@@ -141,6 +141,12 @@ impl Default for RegisterContext {
             cr3: 0,
             rflags: 0x202,
         }
+    }
+}
+
+impl Default for RegisterContext {
+    fn default() -> Self {
+        Self::zeroed()
     }
 }
 
@@ -477,6 +483,7 @@ pub fn init_preemptive() {
     init_bootstrap_process();
     arm_quantum();
     set_preemption_enabled(true);
+    crate::smp::AP_SCHED_READY.store(true, Ordering::Release);
 }
 
 /// Turn the preemptive scheduler on/off.
