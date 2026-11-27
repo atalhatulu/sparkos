@@ -5,8 +5,24 @@ use libspark::println;
 
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
-    println!("[bin]  [etc]  hello  resolv.conf");
-    libspark::process::exit(0);
+    let entries = ["/bin", "/etc", "/etc/hostname", "/bin/hello"];
+    let mut all_ok = true;
+    for path in entries {
+        match libspark::fd::stat(path) {
+            Ok(st) => {
+                if st.is_dir() {
+                    println!("[dir]  {}", path);
+                } else {
+                    println!("[file] {} ({} bytes)", path, st.st_size);
+                }
+            }
+            Err(_) => {
+                println!("ls: cannot stat {}", path);
+                all_ok = false;
+            }
+        }
+    }
+    libspark::process::exit(if all_ok { 0 } else { 1 });
 }
 
 #[panic_handler]

@@ -1342,23 +1342,23 @@ pub struct SeededBlob {
 pub const SEEDED_BINARIES: &[SeededBlob] = &[
     SeededBlob {
         path: "/bin/hello",
-        data: include_bytes!("../../fixtures/hello.elf"),
-        desc: "hello.elf userland binary",
+        data: include_bytes!("../../fixtures/sdk_hello.elf"),
+        desc: "sdk_hello.elf userland binary",
     },
     SeededBlob {
         path: "/bin/echo",
-        data: include_bytes!("../../fixtures/hello.elf"),
-        desc: "echo.elf userland binary",
+        data: include_bytes!("../../fixtures/sdk_echo.elf"),
+        desc: "sdk_echo.elf userland binary",
     },
     SeededBlob {
         path: "/bin/cat",
-        data: include_bytes!("../../fixtures/hello.elf"),
-        desc: "cat.elf userland binary",
+        data: include_bytes!("../../fixtures/sdk_cat.elf"),
+        desc: "sdk_cat.elf userland binary",
     },
     SeededBlob {
         path: "/bin/ls",
-        data: include_bytes!("../../fixtures/hello.elf"),
-        desc: "ls.elf userland binary",
+        data: include_bytes!("../../fixtures/sdk_ls.elf"),
+        desc: "sdk_ls.elf userland binary",
     },
     SeededBlob {
         path: "/bin/touch",
