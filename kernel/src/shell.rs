@@ -663,7 +663,13 @@ impl Shell {
             }
             _ if cmd.starts_with("exec ") || cmd.starts_with("run ") => {
                 let path = if let Some(p) = cmd.strip_prefix("exec ") { p.trim() } else { cmd.strip_prefix("run ").unwrap().trim() };
-                let resolved = crate::fs::resolve_path(&self.cwd, path);
+                let mut resolved = crate::fs::resolve_path(&self.cwd, path);
+                if !path.contains('/') && !crate::fs::file_exists(&resolved) {
+                    let bin_path = alloc::format!("/bin/{}", path);
+                    if crate::fs::file_exists(&bin_path) {
+                        resolved = bin_path;
+                    }
+                }
                 w.set_color(Color::White, Color::Black);
                 writeln!(w, "Program baslatiliyor: {}", resolved).unwrap();
                 drop(w);

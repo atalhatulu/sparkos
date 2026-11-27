@@ -66,7 +66,7 @@ impl TerminalState {
         let mut state = Self {
             window_id,
             pid,
-            cwd: String::from("/home/teha"),
+            cwd: String::from("/"),
             lines: Vec::new(),
             current_input: String::new(),
             cursor_pos: 0,
@@ -217,6 +217,7 @@ impl TerminalState {
                     self.push_line("  touch <file>     - Create new file", TermLineKind::Normal);
                     self.push_line("  cat <file>       - View file contents", TermLineKind::Normal);
                     self.push_line("  rm <file>        - Delete file", TermLineKind::Normal);
+                    self.push_line("  exec <path>      - Execute Ring-3 ELF (/bin/<name> shorthand)", TermLineKind::Normal);
                     self.push_line("  echo <text>      - Print text to stdout", TermLineKind::Normal);
                     self.push_line("  ps               - List active processes", TermLineKind::Normal);
                     self.push_line("  kill <pid>       - Terminate process by PID", TermLineKind::Normal);
@@ -232,61 +233,105 @@ impl TerminalState {
                     self.push_line(&cur, TermLineKind::Normal);
                 }
                 "ls" => {
-                    if self.cwd == "/home/teha" {
-                        self.push_line("projects/   documents/   downloads/   notes.txt   config.toml", TermLineKind::Normal);
-                    } else if self.cwd == "/home/teha/projects" {
-                        self.push_line("src/   docs/   main.rs   sparkos.bin   Cargo.toml", TermLineKind::Normal);
+                    let target_path = if args.is_empty() {
+                        self.cwd.clone()
                     } else {
-                        self.push_line("readme.txt   system.cfg", TermLineKind::Normal);
+                        crate::fs::resolve_path(&self.cwd, args[0])
+                    };
+                    match crate::fs::list_dir(&target_path) {
+                        Ok(entries) => {
+                            if entries.is_empty() {
+                                self.push_line("(empty)", TermLineKind::Normal);
+                            } else {
+                                let formatted: Vec<String> = entries
+                                    .into_iter()
+                                    .map(|(name, is_dir)| {
+                                        if is_dir {
+                                            format!("{}/", name)
+                                        } else {
+                                            name
+                                        }
+                                    })
+                                    .collect();
+                                self.push_line(&formatted.join("   "), TermLineKind::Normal);
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("ls: {}: {}", target_path, e);
+                            self.push_line(&msg, TermLineKind::Error);
+                        }
                     }
                 }
                 "cd" => {
                     if args.is_empty() {
-                        self.cwd = String::from("/home/teha");
+                        self.cwd = String::from("/");
+                        self.push_line("Directory changed to '/'", TermLineKind::Normal);
                     } else {
-                        let target = args[0];
-                        if target == ".." {
-                            if self.cwd == "/home/teha/projects" || self.cwd == "/home/teha/documents" {
-                                self.cwd = String::from("/home/teha");
-                            } else {
-                                self.cwd = String::from("/");
-                            }
-                        } else if target.starts_with('/') {
-                            self.cwd = String::from(target);
+                        let resolved = crate::fs::resolve_path(&self.cwd, args[0]);
+                        if crate::fs::is_dir(&resolved) {
+                            self.cwd = resolved;
+                            let msg = format!("Directory changed to '{}'", self.cwd);
+                            self.push_line(&msg, TermLineKind::Normal);
                         } else {
-                            let new_path = format!("{}/{}", self.cwd.trim_end_matches('/'), target);
-                            self.cwd = new_path;
+                            let msg = format!("cd: {}: No such directory", resolved);
+                            self.push_line(&msg, TermLineKind::Error);
                         }
                     }
-                    let msg = format!("Directory changed to '{}'", self.cwd);
-                    self.push_line(&msg, TermLineKind::Normal);
                 }
                 "mkdir" => {
                     if args.is_empty() {
                         self.push_line("usage: mkdir <dirname>", TermLineKind::Error);
                     } else {
-                        let msg = format!("Created directory '{}'", args[0]);
-                        self.push_line(&msg, TermLineKind::Success);
+                        let resolved = crate::fs::resolve_path(&self.cwd, args[0]);
+                        match crate::fs::mkdir(&resolved) {
+                            Ok(()) => {
+                                let msg = format!("Created directory '{}'", resolved);
+                                self.push_line(&msg, TermLineKind::Success);
+                            }
+                            Err(e) => {
+                                let msg = format!("mkdir: {}: {}", resolved, e);
+                                self.push_line(&msg, TermLineKind::Error);
+                            }
+                        }
                     }
                 }
                 "touch" => {
                     if args.is_empty() {
                         self.push_line("usage: touch <filename>", TermLineKind::Error);
                     } else {
-                        let msg = format!("Created file '{}'", args[0]);
-                        self.push_line(&msg, TermLineKind::Success);
+                        let resolved = crate::fs::resolve_path(&self.cwd, args[0]);
+                        if crate::fs::file_exists(&resolved) {
+                            let msg = format!("Updated '{}'", resolved);
+                            self.push_line(&msg, TermLineKind::Success);
+                        } else {
+                            match crate::fs::write_file(&resolved, "") {
+                                Ok(()) => {
+                                    let msg = format!("Created file '{}'", resolved);
+                                    self.push_line(&msg, TermLineKind::Success);
+                                }
+                                Err(e) => {
+                                    let msg = format!("touch: {}: {}", resolved, e);
+                                    self.push_line(&msg, TermLineKind::Error);
+                                }
+                            }
+                        }
                     }
                 }
                 "cat" => {
                     if args.is_empty() {
                         self.push_line("usage: cat <filename>", TermLineKind::Error);
                     } else {
-                        let filename = args[0];
-                        if filename.ends_with(".txt") || filename.ends_with(".md") {
-                            self.push_line("SparkOS Operating System - Pure Rust Microkernel", TermLineKind::Normal);
-                        } else {
-                            let msg = format!("Contents of '{}' displayed.", filename);
-                            self.push_line(&msg, TermLineKind::Normal);
+                        let resolved = crate::fs::resolve_path(&self.cwd, args[0]);
+                        match crate::fs::read_file(&resolved) {
+                            Ok(content) => {
+                                if !content.is_empty() {
+                                    self.push_line(&content, TermLineKind::Normal);
+                                }
+                            }
+                            Err(e) => {
+                                let msg = format!("cat: {}: {}", resolved, e);
+                                self.push_line(&msg, TermLineKind::Error);
+                            }
                         }
                     }
                 }
@@ -294,8 +339,75 @@ impl TerminalState {
                     if args.is_empty() {
                         self.push_line("usage: rm <filename>", TermLineKind::Error);
                     } else {
-                        let msg = format!("Removed '{}'", args[0]);
-                        self.push_line(&msg, TermLineKind::Success);
+                        let resolved = crate::fs::resolve_path(&self.cwd, args[0]);
+                        match crate::fs::remove(&resolved) {
+                            Ok(()) => {
+                                let msg = format!("Removed '{}'", resolved);
+                                self.push_line(&msg, TermLineKind::Success);
+                            }
+                            Err(e) => {
+                                let msg = format!("rm: {}: {}", resolved, e);
+                                self.push_line(&msg, TermLineKind::Error);
+                            }
+                        }
+                    }
+                }
+                "exec" => {
+                    if args.is_empty() {
+                        self.push_line("usage: exec <path>", TermLineKind::Error);
+                    } else {
+                        let raw = args[0];
+                        let mut resolved = crate::fs::resolve_path(&self.cwd, raw);
+                        if !raw.contains('/') && !crate::fs::file_exists(&resolved) {
+                            let bin_path = format!("/bin/{}", raw);
+                            if crate::fs::file_exists(&bin_path) {
+                                resolved = bin_path;
+                            }
+                        }
+                        match crate::fs::read_file_from_path(&resolved) {
+                            Ok(elf_bytes) => {
+                                match crate::task::process::exec_elf_proc(&resolved, &elf_bytes) {
+                                    Ok(pid) => {
+                                        let status = crate::task::process::waitpid(pid);
+                                        crate::task::process::release_process_address_space(pid);
+                                        {
+                                            let mut sched = crate::task::process::SCHEDULER.lock();
+                                            if let Some(proc) = sched.get_process_mut(pid) {
+                                                crate::cap::destroy_process_cspace(&mut proc.cap_table);
+                                            }
+                                            sched.purge_pid(pid);
+                                        }
+                                        crate::task::PROCESS_LIST.lock().remove(&pid);
+                                        match status {
+                                            Ok(code) => {
+                                                let msg = format!(
+                                                    "Process '{}' (PID {}) exited with status {}",
+                                                    resolved, pid, code
+                                                );
+                                                let kind = if code == 0 {
+                                                    TermLineKind::Success
+                                                } else {
+                                                    TermLineKind::Error
+                                                };
+                                                self.push_line(&msg, kind);
+                                            }
+                                            Err(e) => {
+                                                let msg = format!("exec: waitpid failed: {}", e);
+                                                self.push_line(&msg, TermLineKind::Error);
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let msg = format!("exec: {}: {}", resolved, e);
+                                        self.push_line(&msg, TermLineKind::Error);
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let msg = format!("exec: {}: {}", resolved, e);
+                                self.push_line(&msg, TermLineKind::Error);
+                            }
+                        }
                     }
                 }
                 "echo" => {
