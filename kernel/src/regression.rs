@@ -204,6 +204,7 @@ pub fn run() {
     sleep_mutex_regression();
     iommu_slpt_map_unmap_regression();
     sdk_userspace_slice_regression();
+    ring3_service_pair_ipc_and_supervisor_regression();
     crate::regression_harden::run();
 
     crate::serial_println!("[REGRESSION] ALL PASS");
@@ -1048,6 +1049,164 @@ fn sdk_userspace_slice_regression() {
     dispose(pid_slice);
     assert_eq!(memory::get_memory_stats().0, baseline, "sdk_ipc_fs_slice.elf leaked physical frames");
     crate::serial_println!("[REGRESSION] PASS Ring-3 SDK ipc_fs_slice.elf IPC/FS/EFAULT/ENOSYS vertical slice");
+}
+
+fn ring3_service_pair_ipc_and_supervisor_regression() {
+    use crate::cap::{self, CapHandle, Rights};
+    use crate::ipc::{create_raw_endpoint, ENDPOINTS};
+    use crate::service::{
+        RestartPolicy, ServiceDefinition, ServiceState, SupervisorAction, SERVICE_MANAGER,
+    };
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    let baseline = memory::get_memory_stats().0;
+    let server_elf = include_bytes!("../../fixtures/sdk_ipc_server.elf");
+    let client_elf = include_bytes!("../../fixtures/sdk_ipc_client.elf");
+
+    if !crate::fs::is_dir("/etc") {
+        crate::fs::mkdir("/etc").expect("create /etc");
+    }
+
+    let write_eps = |req_ep: u32, rep_ep: u32| {
+        let mut bytes = [0u8; 8];
+        bytes[..4].copy_from_slice(&req_ep.to_le_bytes());
+        bytes[4..8].copy_from_slice(&rep_ep.to_le_bytes());
+        crate::fs::write_file_bytes("/etc/echo_eps", &bytes).expect("write /etc/echo_eps");
+    };
+
+    let spawn_pair = |tag: &str,
+                      req_ep: u32,
+                      req_root: CapHandle,
+                      rep_ep: u32,
+                      rep_root: CapHandle|
+     -> (u64, u64) {
+        let srv_caps = alloc::vec![
+            (req_ep, cap::grant(req_root, Rights::READ).expect("grant req READ")),
+            (rep_ep, cap::grant(rep_root, Rights::WRITE).expect("grant rep WRITE")),
+        ];
+        let cli_caps = alloc::vec![
+            (req_ep, cap::grant(req_root, Rights::WRITE).expect("grant req WRITE")),
+            (rep_ep, cap::grant(rep_root, Rights::READ).expect("grant rep READ")),
+        ];
+        let srv_name = alloc::format!("ring3-echo-srv-{}", tag);
+        let cli_name = alloc::format!("ring3-echo-cli-{}", tag);
+        let srv_pid = process::exec_elf_proc_with_caps(&srv_name, server_elf, srv_caps)
+            .expect("spawn sdk_ipc_server.elf");
+        let cli_pid = process::exec_elf_proc_with_caps(&cli_name, client_elf, cli_caps)
+            .expect("spawn sdk_ipc_client.elf");
+        (srv_pid, cli_pid)
+    };
+
+    // 1. Provision endpoint pair & register service
+    let (req_ep1, req_root1) = create_raw_endpoint(8).expect("create req_ep1");
+    let (rep_ep1, rep_root1) = create_raw_endpoint(8).expect("create rep_ep1");
+    write_eps(req_ep1, rep_ep1);
+
+    {
+        let mut sm = SERVICE_MANAGER.lock();
+        sm.services.retain(|s| s.def.name != "ring3-echo");
+        sm.register(ServiceDefinition {
+            name: String::from("ring3-echo"),
+            path: String::from("/bin/ipc_echo_server"),
+            dependencies: Vec::new(),
+            restart_policy: RestartPolicy::Always,
+            is_critical: false,
+            max_retries: 3,
+        })
+        .expect("register ring3-echo");
+    }
+
+    // 2. Launch generation-1 Ring-3 server & client concurrently, mark ready, waitpid both
+    let (srv_pid1, cli_pid1) = spawn_pair("gen1", req_ep1, req_root1, rep_ep1, rep_root1);
+    let svc_cap1 = cap::grant(req_root1, Rights::WRITE).expect("grant svc_cap1");
+    {
+        let mut sm = SERVICE_MANAGER.lock();
+        sm.set_service_ready("ring3-echo", srv_pid1, req_ep1, Some(svc_cap1))
+            .expect("set_service_ready gen1");
+        let (ep, _, pid, gen) = sm.lookup("ring3-echo").expect("lookup gen1");
+        assert_eq!(ep, req_ep1);
+        assert_eq!(pid, srv_pid1);
+        assert_eq!(gen, 1);
+    }
+
+    let srv_status1 = process::waitpid(srv_pid1).expect("waitpid srv1");
+    let cli_status1 = process::waitpid(cli_pid1).expect("waitpid cli1");
+    assert_eq!(srv_status1, 0, "sdk_ipc_server.elf gen1 exited with {}", srv_status1);
+    assert_eq!(cli_status1, 0, "sdk_ipc_client.elf gen1 exited with {}", cli_status1);
+    assert!(x86_64::instructions::interrupts::are_enabled());
+    dispose(srv_pid1);
+    dispose(cli_pid1);
+
+    // 3. Supervisor restart + generation-2 reconnect + second Ring-3 IPC roundtrip
+    {
+        let mut sm = SERVICE_MANAGER.lock();
+        let action = sm.handle_process_exit(srv_pid1, srv_status1);
+        assert!(
+            matches!(action, SupervisorAction::Restart(_)),
+            "Always policy must trigger Restart, got {:?}",
+            action
+        );
+        assert!(sm.lookup("ring3-echo").is_none());
+        let inst = sm.services.iter().find(|s| s.def.name == "ring3-echo").unwrap();
+        assert_eq!(inst.state, ServiceState::Restarting);
+        assert_eq!(inst.generation, 2);
+    }
+
+    let (req_ep2, req_root2) = create_raw_endpoint(8).expect("create req_ep2");
+    let (rep_ep2, rep_root2) = create_raw_endpoint(8).expect("create rep_ep2");
+    write_eps(req_ep2, rep_ep2);
+
+    let (srv_pid2, cli_pid2) = spawn_pair("gen2", req_ep2, req_root2, rep_ep2, rep_root2);
+    let svc_cap2 = cap::grant(req_root2, Rights::WRITE).expect("grant svc_cap2");
+    {
+        let mut sm = SERVICE_MANAGER.lock();
+        sm.set_service_ready("ring3-echo", srv_pid2, req_ep2, Some(svc_cap2))
+            .expect("set_service_ready gen2");
+        let (rec_ep, rec_cap, rec_pid, rec_gen) =
+            sm.reconnect("ring3-echo", 1).expect("reconnect gen2");
+        assert_eq!(rec_ep, req_ep2);
+        assert_eq!(rec_cap, Some(svc_cap2));
+        assert_eq!(rec_pid, srv_pid2);
+        assert_eq!(rec_gen, 2);
+    }
+
+    let srv_status2 = process::waitpid(srv_pid2).expect("waitpid srv2");
+    let cli_status2 = process::waitpid(cli_pid2).expect("waitpid cli2");
+    assert_eq!(srv_status2, 0, "sdk_ipc_server.elf gen2 exited with {}", srv_status2);
+    assert_eq!(cli_status2, 0, "sdk_ipc_client.elf gen2 exited with {}", cli_status2);
+    assert!(x86_64::instructions::interrupts::are_enabled());
+    dispose(srv_pid2);
+    dispose(cli_pid2);
+
+    // 4. Clean up temporary file, supervisor entry, endpoints, and capability handles
+    crate::fs::remove("/etc/echo_eps").expect("remove /etc/echo_eps");
+    {
+        let mut sm = SERVICE_MANAGER.lock();
+        sm.services.retain(|s| s.def.name != "ring3-echo");
+    }
+    {
+        let mut eps = ENDPOINTS.lock();
+        eps.remove(&req_ep1);
+        eps.remove(&rep_ep1);
+        eps.remove(&req_ep2);
+        eps.remove(&rep_ep2);
+    }
+    let _ = cap::destroy_owned(svc_cap1);
+    let _ = cap::destroy_owned(svc_cap2);
+    let _ = cap::destroy_owned(req_root1);
+    let _ = cap::destroy_owned(rep_root1);
+    let _ = cap::destroy_owned(req_root2);
+    let _ = cap::destroy_owned(rep_root2);
+
+    assert_eq!(
+        memory::get_memory_stats().0,
+        baseline,
+        "Ring-3 two-process IPC & supervisor regression leaked physical frames"
+    );
+    crate::serial_println!(
+        "[REGRESSION] PASS Ring-3 two-process IPC server/client, capability attenuation, and supervisor restart"
+    );
 }
 
 

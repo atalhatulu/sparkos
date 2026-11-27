@@ -156,6 +156,40 @@ impl Scheduler {
         self.ready.retain(|&p| p != pid);
     }
 
+    /// Pop the next process eligible to run on `cpu_id`, dropping stale
+    /// non-runnable entries and stripping duplicate `pid` entries from `ready`.
+    pub(super) fn pop_next_ready(&mut self, cpu_id: usize) -> Option<u64> {
+        let mut attempts = self.ready.len();
+        while attempts > 0 {
+            attempts -= 1;
+            let candidate = self.ready.pop_front()?;
+            let Some(p) = self.table.get(&candidate) else {
+                continue;
+            };
+            if p.exited
+                || p.reaped
+                || (p.state != ProcessState::Ready && p.state != ProcessState::Exiting)
+            {
+                continue;
+            }
+            if let Some(running_cpu) = p.on_cpu {
+                if running_cpu != cpu_id {
+                    self.ready.push_back(candidate);
+                    continue;
+                }
+            }
+            if let Some(aff_cpu) = p.cpu_affinity {
+                if aff_cpu != cpu_id {
+                    self.ready.push_back(candidate);
+                    continue;
+                }
+            }
+            self.ready.retain(|&x| x != candidate);
+            return Some(candidate);
+        }
+        None
+    }
+
     pub fn is_exited(&self, pid: u64) -> bool {
         self.table.get(&pid).map(|p| p.exited || p.reaped || p.state == ProcessState::Exited || p.state == ProcessState::Terminated).unwrap_or(true)
     }
@@ -374,46 +408,15 @@ fn schedule_internal(mut s: crate::sync::IrqGuard<'static, Scheduler>, hint_next
         }
 
         let next = if let Some(target) = picked_hint {
+            s.ready.retain(|&x| x != target);
             Some(target)
         } else {
-            let mut attempts = s.ready.len();
-            loop {
-                if attempts == 0 {
-                    break None;
-                }
-                attempts -= 1;
-                match s.ready.pop_front() {
-                    Some(candidate) => {
-                        if let Some(p) = s.table.get(&candidate) {
-                            if !p.exited && !p.reaped && p.state != ProcessState::Terminated && p.state != ProcessState::Exited {
-                                // SMP Güvenliği: Eğer süreç başka bir çekirdekte hâlâ çalışıyorsa alma!
-                                if let Some(running_cpu) = p.on_cpu {
-                                    if running_cpu != cpu_id {
-                                        s.ready.push_back(candidate);
-                                        continue;
-                                    }
-                                }
-                                // Faz 34: CPU Affinity kontrolü
-                                if let Some(aff_cpu) = p.cpu_affinity {
-                                    if aff_cpu != cpu_id {
-                                        // Başka bir CPU'ya sabitlenmiş; hazır kuyruğunun arkasına bırakıp sonrakine bak
-                                        s.ready.push_back(candidate);
-                                        continue;
-                                    }
-                                }
-                                break Some(candidate);
-                            }
-                        }
-                    }
-                    None => {
-                        break None;
-                    }
-                }
-            }
+            s.pop_next_ready(cpu_id)
         };
 
         match next {
             Some(pid) => {
+                s.ready.retain(|&x| x != pid);
                 if prev_pid == Some(pid) {
                     if let Some(p) = s.table.get_mut(&pid) {
                         if p.state != ProcessState::Exiting {

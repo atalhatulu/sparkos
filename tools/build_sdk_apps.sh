@@ -59,3 +59,5 @@ build_and_verify() {
 
 build_and_verify "hello" "sdk_hello.elf"
 build_and_verify "ipc_fs_slice" "sdk_ipc_fs_slice.elf"
+build_and_verify "ipc_echo_server" "sdk_ipc_server.elf"
+build_and_verify "ipc_echo_client" "sdk_ipc_client.elf"

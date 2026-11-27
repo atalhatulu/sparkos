@@ -10,6 +10,8 @@ exclude = [
     "sdk/examples/gui-demo",
     "sdk/examples/gui-showcase",
     "sdk/examples/hello",
+    "sdk/examples/ipc_echo_client",
+    "sdk/examples/ipc_echo_server",
     "sdk/examples/ipc_fs_slice",
     "sdk/examples/ls",
     "sdk/examples/terminal",

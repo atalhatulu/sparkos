@@ -72,11 +72,11 @@ jobs:
 
       - name: Verify SDK examples and reproducible ELF fixtures
         run: |
-          for ex in cat echo gui-demo gui-showcase hello ipc_fs_slice ls terminal; do
+          for ex in cat echo gui-demo gui-showcase hello ipc_echo_client ipc_echo_server ipc_fs_slice ls terminal; do
             cargo check --manifest-path "sdk/examples/${ex}/Cargo.toml" --target-dir /tmp/sparkos_sdk_ci
           done
           SDK_TARGET_BASE=/tmp/sparkos_sdk_ci ./tools/build_sdk_apps.sh
-          git diff --exit-code fixtures/sdk_hello.elf fixtures/sdk_ipc_fs_slice.elf
+          git diff --exit-code fixtures/sdk_hello.elf fixtures/sdk_ipc_fs_slice.elf fixtures/sdk_ipc_server.elf fixtures/sdk_ipc_client.elf
 
       - name: Build bootimage with kernel-regression
         run: |

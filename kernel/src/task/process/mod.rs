@@ -6,7 +6,7 @@
 //!
 //! * [`wait_queue`] — intrusive zero-allocation [`WaitQueue`] and sleep queue.
 //! * [`scheduler`] — [`Scheduler`], [`timer_tick`], [`schedule`], context switch asm.
-//! * [`lifecycle`] — process creation, Ring-3 entry, [`exit_current`], [`waitpid`], [`exec_elf_proc`].
+//! * [`lifecycle`] — process creation, Ring-3 entry, [`exit_current`], [`waitpid`], [`exec_elf_proc`], [`exec_elf_proc_with_caps`].
 //! * [`signals`] — POSIX signal constants, delivery, handlers, and masks.
 //! * [`stress`] — deadlock stress test and desktop app launcher.
 //!
