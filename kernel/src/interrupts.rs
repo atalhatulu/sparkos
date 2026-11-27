@@ -92,12 +92,29 @@ pub fn load_cpu_idt() {
 pub const TLB_SHOOTDOWN_VECTOR: u8 = 0xFD;
 pub const RESCHEDULE_IPI_VECTOR: u8 = 0xFC;
 
+/// Clears `RFLAGS.DF` and (when hardware SMAP is active) `RFLAGS.AC` on kernel
+/// entry so hostile Ring-3 flags cannot bypass SMAP and interrupted `SmapGuard`
+/// windows do not leak `AC=1` into IRQ/exception/scheduler paths.
+#[inline(always)]
+fn sanitize_flags_on_entry() {
+    unsafe {
+        core::arch::asm!("cld", options(nostack));
+    }
+    if crate::memory::smap_enabled() {
+        unsafe {
+            core::arch::asm!("clac", options(nostack));
+        }
+    }
+}
+
 extern "x86-interrupt" fn tlb_shootdown_handler(_stack_frame: InterruptStackFrame) {
+    sanitize_flags_on_entry();
     crate::smp::handle_tlb_shootdown_ipi();
     crate::smp::lapic_eoi();
 }
 
 extern "x86-interrupt" fn reschedule_ipi_handler(_stack_frame: InterruptStackFrame) {
+    sanitize_flags_on_entry();
     crate::smp::lapic_eoi();
 }
 
@@ -140,6 +157,7 @@ pub fn init_timer() {
 // ========== Exception Handlers (no error code) ==========
 
 extern "x86-interrupt" fn divide_error_handler(stack: InterruptStackFrame) {
+    sanitize_flags_on_entry();
     // User-mode divide errors recover the faulting process under the process
     // model; only kernel-mode faults halt the kernel.
     if fault_from_user(&stack) {
@@ -150,28 +168,34 @@ extern "x86-interrupt" fn divide_error_handler(stack: InterruptStackFrame) {
 }
 
 extern "x86-interrupt" fn debug_handler(_stack: InterruptStackFrame) {
+    sanitize_flags_on_entry();
     serial_println!("[DEBUG] Trap");
 }
 
 extern "x86-interrupt" fn nmi_handler(_stack: InterruptStackFrame) {
+    sanitize_flags_on_entry();
     serial_println!("[DEBUG] NMI");
 }
 
 extern "x86-interrupt" fn breakpoint_handler(_stack: InterruptStackFrame) {
+    sanitize_flags_on_entry();
     serial_println!("[DEBUG] Breakpoint");
 }
 
 extern "x86-interrupt" fn overflow_handler(_stack: InterruptStackFrame) {
+    sanitize_flags_on_entry();
     serial_println!("[PANIC] Overflow");
     loop { x86_64::instructions::hlt(); }
 }
 
 extern "x86-interrupt" fn bound_range_handler(_stack: InterruptStackFrame) {
+    sanitize_flags_on_entry();
     serial_println!("[PANIC] Bound range");
     loop { x86_64::instructions::hlt(); }
 }
 
 extern "x86-interrupt" fn invalid_opcode_handler(stack: InterruptStackFrame) {
+    sanitize_flags_on_entry();
     if fault_from_user(&stack) {
         recover_user_fault(&stack, 0, "#UD invalid opcode");
     }
@@ -180,6 +204,7 @@ extern "x86-interrupt" fn invalid_opcode_handler(stack: InterruptStackFrame) {
 }
 
 extern "x86-interrupt" fn device_not_available_handler(stack: InterruptStackFrame) {
+    sanitize_flags_on_entry();
     if fault_from_user(&stack) {
         recover_user_fault(&stack, 0, "#NM device not available");
     }
@@ -193,6 +218,7 @@ extern "x86-interrupt" fn invalid_tss_handler(
     _stack: InterruptStackFrame,
     _error_code: u64,
 ) {
+    sanitize_flags_on_entry();
     serial_println!("[PANIC] Invalid TSS (error={:#x})", _error_code);
     loop { x86_64::instructions::hlt(); }
 }
@@ -201,6 +227,7 @@ extern "x86-interrupt" fn segment_not_present_handler(
     _stack: InterruptStackFrame,
     _error_code: u64,
 ) {
+    sanitize_flags_on_entry();
     serial_println!("[PANIC] Segment not present (error={:#x})", _error_code);
     loop { x86_64::instructions::hlt(); }
 }
@@ -242,6 +269,7 @@ extern "x86-interrupt" fn stack_segment_handler(
     stack: InterruptStackFrame,
     error_code: u64,
 ) {
+    sanitize_flags_on_entry();
     if fault_from_user(&stack) {
         let mut msg = StackBuf::<96>::new();
         let _ = core::fmt::write(&mut msg, format_args!("#SS err={:#x}", error_code));
@@ -255,6 +283,7 @@ extern "x86-interrupt" fn general_protection_fault_handler(
     stack: InterruptStackFrame,
     error_code: u64,
 ) {
+    sanitize_flags_on_entry();
     if fault_from_user(&stack) {
         let mut msg = StackBuf::<96>::new();
         let _ = core::fmt::write(&mut msg, format_args!("#GP err={:#x}", error_code));
@@ -274,6 +303,7 @@ extern "x86-interrupt" fn alignment_check_handler(
     stack: InterruptStackFrame,
     error_code: u64,
 ) {
+    sanitize_flags_on_entry();
     if fault_from_user(&stack) {
         let mut msg = StackBuf::<96>::new();
         let _ = core::fmt::write(&mut msg, format_args!("#AC err={:#x}", error_code));
@@ -289,6 +319,7 @@ extern "x86-interrupt" fn double_fault_handler(
     _stack: InterruptStackFrame,
     _error_code: u64,
 ) -> ! {
+    sanitize_flags_on_entry();
     serial_println!("[FATAL] Double fault (error={:#x})", _error_code);
     loop { x86_64::instructions::hlt(); }
 }
@@ -296,6 +327,7 @@ extern "x86-interrupt" fn double_fault_handler(
 #[unsafe(naked)]
 extern "C" fn syscall_entry() {
     core::arch::naked_asm!(
+        "cld",
         "push rbp",
         "mov rbp, rsp",
         "push rbx",
@@ -344,6 +376,7 @@ extern "C" fn syscall_entry() {
 
 #[no_mangle]
 extern "C" fn syscall_handler_inner(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> u64 {
+    sanitize_flags_on_entry();
     crate::syscall::syscall_dispatcher(num, arg1, arg2, arg3, arg4, arg5)
 }
 
@@ -435,6 +468,7 @@ extern "x86-interrupt" fn page_fault_handler(
     stack: InterruptStackFrame,
     error_code: PageFaultErrorCode,
 ) {
+    sanitize_flags_on_entry();
     let addr = x86_64::registers::control::Cr2::read_raw();
 
     // Distinguish user vs kernel faults using the saved code-segment RPL.
@@ -475,6 +509,7 @@ extern "x86-interrupt" fn page_fault_handler(
 static TICK: AtomicU64 = AtomicU64::new(0);
 
 extern "x86-interrupt" fn timer_handler(_stack: InterruptStackFrame) {
+    sanitize_flags_on_entry();
     let current_tick = TICK.fetch_add(1, Ordering::Relaxed) + 1;
 
     // Faz 0.6: Lend Expiry hafifletildi — IRQ içinde kilit almaz, atomik bayrak koyar
@@ -502,6 +537,7 @@ pub fn get_tick() -> u64 {
 }
 
 extern "x86-interrupt" fn keyboard_handler(_stack: InterruptStackFrame) {
+    sanitize_flags_on_entry();
     use x86_64::instructions::port::PortReadOnly;
     
     let mut status_port: PortReadOnly<u8> = PortReadOnly::new(0x64u16);
@@ -526,6 +562,7 @@ extern "x86-interrupt" fn keyboard_handler(_stack: InterruptStackFrame) {
 }
 
 extern "x86-interrupt" fn ata1_handler(_stack: InterruptStackFrame) {
+    sanitize_flags_on_entry();
     unsafe {
         let mut eoi_slave = Port::new(0xA0u16);
         eoi_slave.write(0x20u8);
@@ -535,6 +572,7 @@ extern "x86-interrupt" fn ata1_handler(_stack: InterruptStackFrame) {
 }
 
 extern "x86-interrupt" fn ata2_handler(_stack: InterruptStackFrame) {
+    sanitize_flags_on_entry();
     unsafe {
         let mut eoi_slave = Port::new(0xA0u16);
         eoi_slave.write(0x20u8);
@@ -544,6 +582,7 @@ extern "x86-interrupt" fn ata2_handler(_stack: InterruptStackFrame) {
 }
 
 extern "x86-interrupt" fn mouse_handler(_stack: InterruptStackFrame) {
+    sanitize_flags_on_entry();
     crate::mouse::handle_interrupt();
     unsafe {
         let mut eoi_slave = Port::new(0xA0u16);
@@ -554,6 +593,7 @@ extern "x86-interrupt" fn mouse_handler(_stack: InterruptStackFrame) {
 }
 
 extern "x86-interrupt" fn serial_irq_handler(_stack: InterruptStackFrame) {
+    sanitize_flags_on_entry();
     use x86_64::instructions::port::PortReadOnly;
     unsafe {
         let mut lsr: PortReadOnly<u8> = PortReadOnly::new(0x3FDu16);
@@ -568,6 +608,7 @@ extern "x86-interrupt" fn serial_irq_handler(_stack: InterruptStackFrame) {
 }
 
 extern "x86-interrupt" fn generic_irq_handler(_stack: InterruptStackFrame) {
+    sanitize_flags_on_entry();
     unsafe {
         let mut eoi_slave = Port::new(0xA0u16);
         eoi_slave.write(0x20u8);

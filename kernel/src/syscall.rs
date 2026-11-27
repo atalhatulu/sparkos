@@ -26,6 +26,14 @@ pub extern "C" fn syscall_dispatcher(
     arg4: u64,
     arg5: u64,
 ) -> u64 {
+    unsafe {
+        core::arch::asm!("cld", options(nostack));
+    }
+    if crate::memory::smap_enabled() {
+        unsafe {
+            core::arch::asm!("clac", options(nostack));
+        }
+    }
     let pid = crate::task::process::current_pid();
     if pid > 0 {
         let mut executed = FIRST_EXEC_PIDS.lock();
@@ -93,14 +101,18 @@ pub extern "C" fn syscall_dispatcher(
                 return EACCES;
             }
             // Asama 2.0 / 3: kernel adresini ve geçersiz kullanıcı tamponlarını engelle.
-            let elf_bytes = match crate::sec_mem::validate_user_ptr(arg1, arg2 as usize) {
+            let elf_bytes = match crate::sec_mem::copy_from_user_vec(
+                arg1,
+                arg2 as usize,
+                crate::elf::MAX_IMAGE_BYTES,
+            ) {
                 Ok(b) => b,
                 Err(_) => {
                     serial_println!("[SYSCALL] SYS_EXEC Error: invalid user buffer (EFAULT)");
                     return EFAULT;
                 }
             };
-            match crate::task::process::exec_elf_proc("execd", elf_bytes) {
+            match crate::task::process::exec_elf_proc("execd", &elf_bytes) {
                 Ok(pid) => pid,
                 Err(e) => {
                     serial_println!("[SYSCALL] SYS_EXEC failed: {}", e);
@@ -229,13 +241,15 @@ pub extern "C" fn syscall_dispatcher(
         #[cfg(feature = "legacy-desktop")]
         SYS_POLL_EVENT => {
             let pid = crate::task::process::current_pid();
+            let ev_size = core::mem::size_of::<crate::input::InputEvent>();
+            if crate::sec_mem::check_user_write_range(arg1, ev_size).is_err() {
+                return EFAULT;
+            }
             if let Some(ev) = crate::input::INPUT_QUEUES.lock().get_mut(&pid).and_then(|q| q.pop()) {
-                let ev_size = core::mem::size_of::<crate::input::InputEvent>();
-                if let Ok(dst_slice) = crate::sec_mem::validate_user_ptr_mut(arg1, ev_size) {
-                    unsafe {
-                        let ev_bytes = core::slice::from_raw_parts(&ev as *const _ as *const u8, ev_size);
-                        dst_slice.copy_from_slice(ev_bytes);
-                    }
+                let ev_bytes = unsafe {
+                    core::slice::from_raw_parts(&ev as *const _ as *const u8, ev_size)
+                };
+                if crate::sec_mem::copy_to_user(arg1, ev_bytes).is_ok() {
                     1
                 } else {
                     EFAULT
@@ -302,6 +316,9 @@ pub extern "C" fn syscall_dispatcher(
     }
 }
 
+/// Maximum payload size accepted per IPC send / console write syscall (64 KiB).
+const MAX_SYSCALL_COPY_LEN: usize = 64 * 1024;
+
 fn sys_ipc_send(ep_id: u64, buf_ptr: u64, len: u64, attach_slot: u64, mode_val: u64) -> u64 {
     let pid = crate::task::process::current_pid();
     let sender_cap = match crate::task::process::with_cap_table(pid, |t| {
@@ -311,7 +328,7 @@ fn sys_ipc_send(ep_id: u64, buf_ptr: u64, len: u64, attach_slot: u64, mode_val: 
         _ => return EACCES,
     };
 
-    let data = match crate::sec_mem::validate_user_ptr(buf_ptr, len as usize) {
+    let data = match crate::sec_mem::copy_from_user_vec(buf_ptr, len as usize, MAX_SYSCALL_COPY_LEN) {
         Ok(d) => d,
         Err(_) => return EFAULT,
     };
@@ -330,7 +347,7 @@ fn sys_ipc_send(ep_id: u64, buf_ptr: u64, len: u64, attach_slot: u64, mode_val: 
         _ => crate::ipc::TransferMode::None,
     };
 
-    match crate::ipc::raw_ipc_send(ep_id as u32, sender_cap, data, attached_cap, mode) {
+    match crate::ipc::raw_ipc_send(ep_id as u32, sender_cap, &data, attached_cap, mode) {
         Ok(_) => 0,
         Err(e) => e.to_errno_ret(),
     }
@@ -346,50 +363,47 @@ fn sys_ipc_send(ep_id: u64, buf_ptr: u64, len: u64, attach_slot: u64, mode_val: 
 ///   - Capability yoksa: `out_status_ptr`'ye 0 yazılır.
 fn copy_ipc_msg_to_user(
     msg: crate::ipc::CapMessage<alloc::vec::Vec<u8>>,
-    out_buf: &mut [u8],
+    buf_ptr: u64,
     out_cap_ptr: u64,
     out_status_ptr: u64,
     max_len: u64,
 ) -> u64 {
     let n = core::cmp::min(msg.payload.len(), max_len as usize);
-    out_buf[..n].copy_from_slice(&msg.payload[..n]);
+    if crate::sec_mem::copy_to_user(buf_ptr, &msg.payload[..n]).is_err() {
+        return EFAULT;
+    }
 
     let mut cap_status: u32 = 0; // 0 = OK / No cap, 1 = CAP_REVOKED, 2 = CAP_INVALID
+    let mut cap_bytes_opt: Option<[u8; 8]> = None;
 
     if let Some(cap) = msg.capability {
         match crate::cap::check_rights(cap, crate::cap::Rights::empty()) {
             Ok(_) => {
-                if out_cap_ptr != 0 {
-                    if let Ok(cap_bytes) = crate::sec_mem::validate_user_ptr_mut(out_cap_ptr, 8) {
-                        cap_bytes[..4].copy_from_slice(&cap.slot.to_le_bytes());
-                        cap_bytes[4..8].copy_from_slice(&cap.generation.to_le_bytes());
-                    }
-                }
+                let mut bytes = [0u8; 8];
+                bytes[..4].copy_from_slice(&cap.slot.to_le_bytes());
+                bytes[4..8].copy_from_slice(&cap.generation.to_le_bytes());
+                cap_bytes_opt = Some(bytes);
                 cap_status = 0;
             }
             Err(crate::cap::CapError::Revoked) => {
-                if out_cap_ptr != 0 {
-                    if let Ok(cap_bytes) = crate::sec_mem::validate_user_ptr_mut(out_cap_ptr, 8) {
-                        cap_bytes.fill(0);
-                    }
-                }
+                cap_bytes_opt = Some([0u8; 8]);
                 cap_status = 1; // CAP_REVOKED
             }
             Err(_) => {
-                if out_cap_ptr != 0 {
-                    if let Ok(cap_bytes) = crate::sec_mem::validate_user_ptr_mut(out_cap_ptr, 8) {
-                        cap_bytes.fill(0);
-                    }
-                }
+                cap_bytes_opt = Some([0u8; 8]);
                 cap_status = 2; // CAP_INVALID
             }
         }
     }
 
-    if out_status_ptr != 0 {
-        if let Ok(status_bytes) = crate::sec_mem::validate_user_ptr_mut(out_status_ptr, 4) {
-            status_bytes.copy_from_slice(&cap_status.to_le_bytes());
+    if out_cap_ptr != 0 {
+        if let Some(ref cap_bytes) = cap_bytes_opt {
+            let _ = crate::sec_mem::copy_to_user(out_cap_ptr, cap_bytes);
         }
+    }
+
+    if out_status_ptr != 0 {
+        let _ = crate::sec_mem::copy_to_user(out_status_ptr, &cap_status.to_le_bytes());
     }
 
     n as u64
@@ -408,13 +422,12 @@ fn sys_ipc_recv(ep_id: u64, buf_ptr: u64, max_len: u64, out_cap_ptr: u64, out_st
         _ => return EACCES,
     };
 
-    let out_buf = match crate::sec_mem::validate_user_ptr_mut(buf_ptr, max_len as usize) {
-        Ok(b) => b,
-        Err(_) => return EFAULT,
-    };
+    if crate::sec_mem::check_user_write_range(buf_ptr, max_len as usize).is_err() {
+        return EFAULT;
+    }
 
     match crate::ipc::raw_ipc_recv(ep_id as u32, receiver_cap) {
-        Ok(msg) => copy_ipc_msg_to_user(msg, out_buf, out_cap_ptr, out_status_ptr, max_len),
+        Ok(msg) => copy_ipc_msg_to_user(msg, buf_ptr, out_cap_ptr, out_status_ptr, max_len),
         Err(e) => e.to_errno_ret(),
     }
 }
@@ -434,13 +447,12 @@ fn sys_ipc_try_recv(ep_id: u64, buf_ptr: u64, max_len: u64, out_cap_ptr: u64, ou
         _ => return EACCES,
     };
 
-    let out_buf = match crate::sec_mem::validate_user_ptr_mut(buf_ptr, max_len as usize) {
-        Ok(b) => b,
-        Err(_) => return EFAULT,
-    };
+    if crate::sec_mem::check_user_write_range(buf_ptr, max_len as usize).is_err() {
+        return EFAULT;
+    }
 
     match crate::ipc::raw_ipc_try_recv(ep_id as u32, receiver_cap) {
-        Ok(Some(msg)) => copy_ipc_msg_to_user(msg, out_buf, out_cap_ptr, out_status_ptr, max_len),
+        Ok(Some(msg)) => copy_ipc_msg_to_user(msg, buf_ptr, out_cap_ptr, out_status_ptr, max_len),
         Ok(None) => EAGAIN,
         Err(e) => e.to_errno_ret(),
     }
@@ -623,14 +635,14 @@ fn sys_yield() -> u64 {
 fn sys_write(fd: u64, buf_ptr: u64, len: u64) -> u64 {
     if fd == 1 || fd == 2 { // stdout or stderr
         let len_usize = len as usize;
-        let bytes = match crate::sec_mem::validate_user_ptr(buf_ptr, len_usize) {
+        let bytes = match crate::sec_mem::copy_from_user_vec(buf_ptr, len_usize, MAX_SYSCALL_COPY_LEN) {
             Ok(b) => b,
             Err(_) => {
                 serial_println!("[SYSCALL] sys_write Error: invalid user buffer (EFAULT)");
                 return EFAULT;
             }
         };
-        if let Ok(s) = core::str::from_utf8(bytes) {
+        if let Ok(s) = core::str::from_utf8(&bytes) {
             let mut w = x86_64::instructions::interrupts::without_interrupts(|| crate::vga_buffer::WRITE_LOCK.lock());
             let color = if fd == 1 { crate::vga_buffer::Color::LightGreen } else { crate::vga_buffer::Color::LightRed };
             w.set_color(color, crate::vga_buffer::Color::Black);
@@ -803,17 +815,20 @@ fn sys_ipc_create_slot(dma_fd: u64, offset: u64, len: u64) -> u64 {
     fd as u64
 }
 
+/// Maximum raw Ethernet frame length accepted by `sys_net_send_frame`.
+const MAX_NET_FRAME_LEN: usize = 8192;
+
 /// Aşama 6.3: Zero-Copy L2 Frame Gönderim Köprüsü.
 #[allow(static_mut_refs)]
 fn sys_net_send_frame(buf_ptr: u64, len: u64) -> u64 {
     if !crate::task::process::current_is_user_process() {
         return EACCES;
     }
-    let bytes = match crate::sec_mem::validate_user_ptr(buf_ptr, len as usize) {
+    let bytes = match crate::sec_mem::copy_from_user_vec(buf_ptr, len as usize, MAX_NET_FRAME_LEN) {
         Ok(b) => b,
         Err(_) => return EFAULT,
     };
-    if crate::rtl8139::send_packet(bytes) {
+    if crate::rtl8139::send_packet(&bytes) {
         return len;
     }
     EACCES
@@ -824,13 +839,14 @@ fn sys_net_recv_frame(buf_ptr: u64, max_len: u64) -> u64 {
     if !crate::task::process::current_is_user_process() {
         return EACCES;
     }
-    let user_buf = match crate::sec_mem::validate_user_ptr_mut(buf_ptr, max_len as usize) {
-        Ok(b) => b,
-        Err(_) => return EFAULT,
-    };
+    if crate::sec_mem::check_user_write_range(buf_ptr, max_len as usize).is_err() {
+        return EFAULT;
+    }
     if let Some(packet) = crate::rtl8139::poll_rx() {
         let copy_len = packet.len().min(max_len as usize);
-        user_buf[..copy_len].copy_from_slice(&packet[..copy_len]);
+        if crate::sec_mem::copy_to_user(buf_ptr, &packet[..copy_len]).is_err() {
+            return EFAULT;
+        }
         return copy_len as u64;
     }
     EAGAIN
