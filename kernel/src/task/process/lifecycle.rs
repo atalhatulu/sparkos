@@ -21,6 +21,9 @@ pub(super) fn alloc_pid() -> u64 {
 }
 
 fn insert_process_locked(s: &mut Scheduler, name: &str) -> u64 {
+    if s.ready.capacity() < s.table.len().saturating_add(MAX_PROCESSES) {
+        s.ready.reserve(MAX_PROCESSES);
+    }
     if s.table.len() >= MAX_PROCESSES {
         let reaped_pids: Vec<u64> = s
             .table
@@ -436,6 +439,29 @@ pub fn release_process_address_space(pid: u64) -> bool {
     true
 }
 
+/// Release all per-process kernel/user resources (`surface`, `wm`, `input`,
+/// `user_cr3`, `ipc`, `fd`, `cap_table`) outside the `SCHEDULER` lock.
+pub(super) fn cleanup_process_resources(pid: u64) {
+    #[cfg(feature = "legacy-desktop")]
+    {
+        // TODO(Faz5): Desktop kaynakları Ring 3 IPC ile temizlenecek.
+        crate::surface::cleanup_surfaces_for_pid(pid);
+        crate::wm::cleanup_windows_for_pid(pid);
+        crate::input::cleanup_input_for_pid(pid);
+    }
+    release_process_address_space(pid);
+    crate::ipc::hangup_channel_for_pid(pid as u32);
+    crate::fd::cleanup_process_fds(pid);
+    let mut caps = {
+        let mut s = SCHEDULER.lock();
+        s.table
+            .get_mut(&pid)
+            .map(|p| core::mem::take(&mut p.cap_table))
+            .unwrap_or_default()
+    };
+    crate::cap::destroy_process_cspace(&mut caps);
+}
+
 /// Terminate the running process and switch to the next ready one (or idle). Never returns.
 pub fn exit_current() -> ! {
     x86_64::instructions::interrupts::enable();
@@ -467,21 +493,7 @@ pub fn exit_current() -> ! {
         s.current_for_cpu(cpu_id)
     };
     if let Some(pid) = exiting_pid {
-        #[cfg(feature = "legacy-desktop")]
-        {
-            // TODO(Faz5): Desktop kaynakları Ring 3 IPC ile temizlenecek.
-            crate::surface::cleanup_surfaces_for_pid(pid);
-            crate::wm::cleanup_windows_for_pid(pid);
-            crate::input::cleanup_input_for_pid(pid);
-        }
-        release_process_address_space(pid);
-        crate::ipc::hangup_channel_for_pid(pid as u32);
-        crate::fd::cleanup_process_fds(pid);
-        let mut caps = {
-            let mut s = SCHEDULER.lock();
-            s.table.get_mut(&pid).map(|p| core::mem::take(&mut p.cap_table)).unwrap_or_default()
-        };
-        crate::cap::destroy_process_cspace(&mut caps);
+        cleanup_process_resources(pid);
     }
 
     x86_64::instructions::interrupts::disable();

@@ -99,6 +99,7 @@ pub enum ProcessState {
     Ready,
     Running,
     Blocked,
+    Stopped,
     Exiting,
     Crashed,
     Terminated,
@@ -285,6 +286,8 @@ pub struct Process {
     pub wait_prev: Option<u64>,
     /// Hangi çekirdekte çalıştığı (None == hiçbir çekirdekte aktif çalışmıyor)
     pub on_cpu: Option<usize>,
+    /// SIGKILL ile sonlandırılmak üzere işaretlendi (aktif CPU çıkışında işlenir)
+    pub kill_pending: bool,
 }
 
 impl Process {
@@ -321,6 +324,7 @@ impl Process {
             allowed_ports: None,
             cpu_affinity: None,
             on_cpu: None,
+            kill_pending: false,
             pending_signals: 0,
             blocked_signals: 0,
             signal_handlers: BTreeMap::new(),
@@ -462,6 +466,9 @@ pub fn get_system_metrics_snapshot() -> alloc::vec::Vec<ProcessMetricsSnapshot> 
 
 fn init_bootstrap_process() {
     let mut s = SCHEDULER.lock();
+    if s.ready.capacity() < lifecycle::MAX_PROCESSES * 2 {
+        s.ready.reserve(lifecycle::MAX_PROCESSES * 2);
+    }
     if s.current_for_cpu(0).is_some() {
         return;
     }
