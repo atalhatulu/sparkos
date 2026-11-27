@@ -1,9 +1,9 @@
 # SparkOS Onarım ve Tamamlama Planı
 
 **Başlangıç Commit:** `6407016` (`main`)  
-**Güncel Commit:** `e779ff1` (`main`)  
+**Güncel Commit:** `91e312f` (`main` — entegrasyon sonrası doğrulandı)  
 **Tarih:** 2026-11-27  
-**Durum:** Aşama 1–3, Faz A–C (v2.0) ve `auditor-v2` + `audit-fix-v2` (`e779ff1`) tamamlandı ve doğrulandı
+**Durum:** Aşama 1–3, Faz A–C (v2.0), `auditor-v2` + `audit-fix-v2`, kapsamlı denetim onarımları (9 KRİTİK + YÜKSEK/ORTA/DÜŞÜK) ve `/bin/{hello,echo,cat,ls}` Ring-3 ELF + gerçek SPFS terminal/shell yürütmesi tamamlandı ve doğrulandı
 
 ## Tespit Edilen Canlı Kırılmalar ve Ek Kök Nedenler (Aşama 1'de Giderildi)
 1. `HEAD` (`6407016`) üzerinde `qemu_smoke.py --regression` ilk Ring-3 `sys_exit(0)` (`regression-hello`, pid 16) sırasında `exit_current()` içindeki `ProcessState::Exiting` + `timer_tick()` önleme yarışı nedeniyle zaman aşımına düşüyordu.
@@ -93,3 +93,22 @@
 | **Donanımsal SMAP (`-cpu max`)** | `qemu-system-x86_64 -cpu max` + `regression_harden.rs` | `CR4.SMAP` etkin, `SmapGuard` (`stac`/`clac`), `copy_from_user_vec` ve çıkışta `EFLAGS.AC == 0` doğrulandı |
 | **Q35 + Intel VT-d (IOMMU)** | `qemu-system-x86_64 -M q35,kernel-irqchip=split -device intel-iommu` | Domain 1 SLPT map/lookup/unmap, OOM rollback ve yetkisiz DMA reddi doğrulandı |
 | **Deadlock-Stress & Masaüstü Denemesi** | `tools/qemu_desktop_trial.py` / deadlock-stress | Kilit sıralaması ihlali ve kilitlenme olmadan masaüstü kare sunumu doğrulandı |
+
+---
+
+## Doğrulama Kayıtları (Denetim Onarımları & Gerçek Ring-3 `/bin` ELF'leri, `91e312f` itibarıyla)
+
+- **Gerçek `/bin/{hello,echo,cat,ls}` ve Terminal/Shell Entegrasyonu:**
+  - `sdk/examples/{hello,echo,cat,ls,terminal}` + `tools/build_sdk_apps.sh` ile 8 ayrı Ring-3 ELF (`fixtures/sdk_{hello,echo,cat,ls,terminal,ipc_fs_slice,ipc_server,ipc_client}.elf`, giriş `0x40000000`, sıfır `RWE`) üretildi ve `kernel/src/fs.rs` (`SEEDED_BINARIES`) içine bağlandı.
+  - `kernel/src/terminal_app.rs` (`cwd = "/"`, `ls`/`cd`/`mkdir`/`touch`/`cat`/`rm` gerçek `crate::fs::*` çağrıları, `exec <path>` + `/bin/<name>` kısayolu ve `waitpid` temizliği) ve `kernel/src/shell.rs` (`exec`/`run` bare `/bin/<name>` çözümü) güncellendi.
+  - `kernel/src/regression.rs` içine `real_bin_elfs_regression()` eklendi (`/bin/{hello,echo,cat,ls}` Ring-3 ELF yürütmesi, `status == 0` ve 0-frame sızıntı doğrulaması).
+
+| Doğrulama Alanı | Komut / Araç | Kapsam ve Sonuç |
+|---|---|---|
+| **Mimari Bağımlılık Sınırı** | `./tools/check_deps.sh` | BAŞARILI (20 kural, 37 Grup A dosyası, 53 geçerli referans, 0 ihlal) |
+| **Konak Test Paketi** | `cd host-tests && cargo test -- --test-threads=1` | **928/928** test geçti (0 failed, 0 ignored) |
+| **SDK Örnekleri & Derleme** | `cargo check` (10/10) + `./tools/build_sdk_apps.sh` | 10/10 `sdk/examples/*` geçti; 8/8 ELF üretildi (giriş `0x40000000`, sıfır `RWE`) |
+| **QEMU Regresyon (2-CPU/256M)** | `tools/qemu_smoke.py --regression --cpus 2 --memory 256M` | **48/48** `[REGRESSION] PASS` + `[REGRESSION] ALL PASS` |
+| **QEMU Regresyon (1-CPU/128M)** | `tools/qemu_smoke.py --regression --cpus 1 --memory 128M` | **48/48** `[REGRESSION] PASS` + `[REGRESSION] ALL PASS` |
+| **Donanımsal SMAP (`-cpu max`)** | `qemu-system-x86_64 -cpu max -smp 2 -m 256M` | `CR4.SMAP` etkin, **48/48** `[REGRESSION] PASS` + `[REGRESSION] ALL PASS` |
+| **Masaüstü Denemesi (TCG)** | `tools/qemu_desktop_trial.py --accel tcg` | Kilitlenme/hata olmadan masaüstü kare sunumu doğrulandı |
