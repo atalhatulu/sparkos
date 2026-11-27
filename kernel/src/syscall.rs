@@ -114,7 +114,9 @@ pub extern "C" fn syscall_dispatcher(
             let mut sched = crate::task::process::SCHEDULER.lock();
             if let Some(proc) = sched.get_process_mut(target_pid) {
                 if proc.exited || proc.reaped {
-                    let code = proc.exit_code;
+                    // Mask to 31 bits so bit 63 == 0 and exit status never collides
+                    // with negative errno returns (-EAGAIN / -ENOENT).
+                    let code = proc.exit_code & 0x7FFF_FFFF;
                     proc.reaped = true;
                     code
                 } else {
@@ -251,9 +253,17 @@ pub extern "C" fn syscall_dispatcher(
         }
         SYS_SETAFFINITY => {
             let pid = if arg1 == 0 { crate::task::process::current_pid() } else { arg1 };
-            let target_cpu = if arg2 == u64::MAX { None } else { Some(arg2 as usize) };
+            let target_cpu = if arg2 == spark_abi::errno::AFFINITY_ANY || arg2 == u64::MAX {
+                None
+            } else {
+                match usize::try_from(arg2) {
+                    Ok(cpu) => Some(cpu),
+                    Err(_) => return EINVAL_RET,
+                }
+            };
             match crate::task::process::set_process_cpu_affinity(pid, target_cpu) {
                 Ok(_) => 0,
+                Err("Process not found") => ESRCH_RET,
                 Err(_) => EINVAL_RET,
             }
         }
@@ -261,7 +271,7 @@ pub extern "C" fn syscall_dispatcher(
             let pid = if arg1 == 0 { crate::task::process::current_pid() } else { arg1 };
             match crate::task::process::get_process_cpu_affinity(pid) {
                 Some(Some(cpu)) => cpu as u64,
-                Some(None) => u64::MAX, // Any CPU
+                Some(None) => spark_abi::errno::AFFINITY_ANY,
                 None => ESRCH_RET,
             }
         }
@@ -322,8 +332,7 @@ fn sys_ipc_send(ep_id: u64, buf_ptr: u64, len: u64, attach_slot: u64, mode_val: 
 
     match crate::ipc::raw_ipc_send(ep_id as u32, sender_cap, data, attached_cap, mode) {
         Ok(_) => 0,
-        Err(crate::cap::CapError::NoRights) => EACCES,
-        Err(_) => EIO_RET,
+        Err(e) => e.to_errno_ret(),
     }
 }
 
@@ -406,8 +415,7 @@ fn sys_ipc_recv(ep_id: u64, buf_ptr: u64, max_len: u64, out_cap_ptr: u64, out_st
 
     match crate::ipc::raw_ipc_recv(ep_id as u32, receiver_cap) {
         Ok(msg) => copy_ipc_msg_to_user(msg, out_buf, out_cap_ptr, out_status_ptr, max_len),
-        Err(crate::cap::CapError::NoRights) => EACCES,
-        Err(_) => EIO_RET,
+        Err(e) => e.to_errno_ret(),
     }
 }
 
@@ -434,8 +442,7 @@ fn sys_ipc_try_recv(ep_id: u64, buf_ptr: u64, max_len: u64, out_cap_ptr: u64, ou
     match crate::ipc::raw_ipc_try_recv(ep_id as u32, receiver_cap) {
         Ok(Some(msg)) => copy_ipc_msg_to_user(msg, out_buf, out_cap_ptr, out_status_ptr, max_len),
         Ok(None) => EAGAIN,
-        Err(crate::cap::CapError::NoRights) => EACCES,
-        Err(_) => EIO_RET,
+        Err(e) => e.to_errno_ret(),
     }
 }
 
@@ -465,7 +472,7 @@ fn sys_ipc_create_endpoint(capacity: u64) -> u64 {
         Ok(pair) => pair,
         Err(e) => {
             serial_println!("[SYSCALL] SYS_IPC_CREATE_ENDPOINT failed: {:?}", e);
-            return ENOMEM_RET;
+            return e.to_errno_ret();
         }
     };
     serial_println!("[SYSCALL] pid {} created endpoint {}", pid, ep_id);
@@ -530,7 +537,7 @@ fn sys_ipc_bind_irq(device_fd: u64, irq: u64, ep_id: u64) -> u64 {
         }
         Err(e) => {
             serial_println!("[SYSCALL] SYS_IPC_BIND_IRQ failed: {:?}", e);
-            EACCES
+            e.to_errno_ret()
         }
     }
 }
@@ -559,9 +566,9 @@ fn sys_ioperm(start_port: u64, end_port: u64, enable: u64) -> u64 {
         }
     };
 
-    if crate::cap::port_range_allowed(device_cap, start_port as u16, end_port as u16).is_err() {
-        serial_println!("[SYSCALL] sys_ioperm EACCES: pid {} ports {:#x}..={:#x} outside bound device range", pid, start_port, end_port);
-        return EACCES;
+    if let Err(e) = crate::cap::port_range_allowed(device_cap, start_port as u16, end_port as u16) {
+        serial_println!("[SYSCALL] sys_ioperm {:?}: pid {} ports {:#x}..={:#x} outside bound device range", e, pid, start_port, end_port);
+        return e.to_errno_ret();
     }
 
     if enable != 0 {
@@ -673,9 +680,9 @@ fn sys_map_dma(dma_slot: u64, virt_addr: u64, pages: u64) -> u64 {
     };
 
     // Rights::MAP(4) | Rights::DMA(16) kontrolü
-    if crate::cap::check_rights(cap_handle, crate::cap::Rights(4 | 16)).is_err() {
-        serial_println!("[SYSCALL] SYS_MAP_DMA EACCES: missing MAP|DMA rights");
-        return EACCES;
+    if let Err(e) = crate::cap::check_rights(cap_handle, crate::cap::Rights(4 | 16)) {
+        serial_println!("[SYSCALL] SYS_MAP_DMA {:?}: missing MAP|DMA rights", e);
+        return e.to_errno_ret();
     }
 
     let (phys_addr, max_pages) = match crate::dma_region::lookup_dma_region(cap_handle.slot) {
@@ -736,9 +743,9 @@ fn sys_ipc_create_slot(dma_fd: u64, offset: u64, len: u64) -> u64 {
     };
 
     // Rights::MAP(4) | Rights::DMA(16) kontrolü
-    if crate::cap::check_rights(dma_cap, crate::cap::Rights(4 | 16)).is_err() {
-        serial_println!("[SYSCALL] SYS_IPC_CREATE_SLOT EACCES: missing MAP|DMA rights");
-        return EACCES;
+    if let Err(e) = crate::cap::check_rights(dma_cap, crate::cap::Rights(4 | 16)) {
+        serial_println!("[SYSCALL] SYS_IPC_CREATE_SLOT {:?}: missing MAP|DMA rights", e);
+        return e.to_errno_ret();
     }
 
     let (region_phys, pages) = match crate::dma_region::lookup_dma_region(dma_cap.slot) {
@@ -762,14 +769,14 @@ fn sys_ipc_create_slot(dma_fd: u64, offset: u64, len: u64) -> u64 {
         Ok(h) => h,
         Err(e) => {
             serial_println!("[SYSCALL] SYS_IPC_CREATE_SLOT failed: capability store exhausted ({:?})", e);
-            return ENOMEM_RET;
+            return e.to_errno_ret();
         }
     };
     let (kind, object_idx) = match crate::cap::object_identity(slot_cap) {
         Ok(pair) => pair,
         Err(e) => {
             serial_println!("[SYSCALL] SYS_IPC_CREATE_SLOT failed: object_identity {:?}", e);
-            return ENOMEM_RET;
+            return e.to_errno_ret();
         }
     };
     debug_assert_eq!(kind, crate::cap::ObjectKind::Memory);
@@ -839,8 +846,8 @@ fn sys_ipc_cancel(ep_id: u64) -> u64 {
         _ => return EACCES,
     };
 
-    if crate::cap::check_rights(cap_handle, crate::cap::Rights(1 | 2)).is_err() {
-        return EACCES;
+    if let Err(e) = crate::cap::check_rights(cap_handle, crate::cap::Rights(1 | 2)) {
+        return e.to_errno_ret();
     }
 
     match crate::ipc::cancel_endpoint(ep_id as u32, cap_handle) {
@@ -848,6 +855,6 @@ fn sys_ipc_cancel(ep_id: u64) -> u64 {
             serial_println!("[SYSCALL] sys_ipc_cancel: canceled {} in-flight messages on ep {}", canceled_count, ep_id);
             0
         }
-        Err(_) => EACCES,
+        Err(e) => e.to_errno_ret(),
     }
 }

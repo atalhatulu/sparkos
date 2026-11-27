@@ -29,6 +29,9 @@ pub mod errno {
     pub const EINVAL_RET: u64 = (-22i64) as u64;
     pub const ENOSYS_RET: u64 = (-38i64) as u64;
     pub const EQUOTA_RET: u64 = (-122i64) as u64;
+
+    /// Sentinel CPU affinity meaning "may run on any CPU" (fits in positive i64/u32).
+    pub const AFFINITY_ANY: u64 = u32::MAX as u64;
 }
 
 pub mod syscall {
@@ -106,6 +109,18 @@ pub mod cap {
                 CapError::Exhausted => crate::errno::ENOMEM,
                 CapError::AlreadyExists => crate::errno::EAGAIN,
                 CapError::QuotaExceeded => crate::errno::EQUOTA,
+            }
+        }
+
+        /// Returns the signed syscall return encoding (`-errno` as `u64`).
+        pub const fn to_errno_ret(&self) -> u64 {
+            match self {
+                CapError::Invalid => crate::errno::EINVAL_RET,
+                CapError::Revoked | CapError::NoRights => crate::errno::EACCES_RET,
+                CapError::NotFound => crate::errno::ENOENT_RET,
+                CapError::Exhausted => crate::errno::ENOMEM_RET,
+                CapError::AlreadyExists => crate::errno::EAGAIN_RET,
+                CapError::QuotaExceeded => crate::errno::EQUOTA_RET,
             }
         }
     }
