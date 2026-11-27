@@ -490,7 +490,9 @@ pub fn dump_process_stacks() {
 pub fn timer_tick() {
     let tick_num = SCHED_TICK.fetch_add(1, Ordering::Relaxed) + 1;
     let cpu = crate::smp::this_cpu();
-    if !cpu.preemption_enabled.load(Ordering::Relaxed) {
+    if !cpu.preemption_enabled.load(Ordering::Relaxed)
+        || cpu.preempt_disable.load(Ordering::Acquire) > 0
+    {
         return;
     }
 
@@ -550,6 +552,7 @@ pub fn ap_reschedule_from_ipi() {
         || !crate::smp::PER_CPU_BLOCKS[0]
             .preemption_enabled
             .load(Ordering::Relaxed)
+        || cpu.preempt_disable.load(Ordering::Acquire) > 0
     {
         return;
     }

@@ -553,6 +553,15 @@ pub fn destroy_user_address_space(cr3: u64) -> Result<(), &'static str> {
         || Cr3::read().0.start_address().as_u64() == cr3 {
         return Err("Cannot destroy the active or shared address space");
     }
+    let cow_vas: alloc::collections::BTreeSet<u64> = {
+        let guard = COW_PAGES.lock();
+        guard
+            .pages
+            .keys()
+            .filter(|&&(c, _)| c == cr3)
+            .map(|&(_, va)| va)
+            .collect()
+    };
     let offset = unsafe { PHYS_OFFSET };
     unsafe {
         let root = &mut *((offset + cr3) as *mut PageTable);
@@ -561,16 +570,19 @@ pub fn destroy_user_address_space(cr3: u64) -> Result<(), &'static str> {
         if l3[1].flags().contains(PageTableFlags::PRESENT) {
             let l2_phys = l3[1].addr();
             let l2 = &mut *((offset + l2_phys.as_u64()) as *mut PageTable);
-            for e2 in l2.iter_mut() {
+            for (i2, e2) in l2.iter_mut().enumerate() {
                 if !e2.flags().contains(PageTableFlags::PRESENT) { continue; }
                 if e2.flags().contains(PageTableFlags::HUGE_PAGE) {
                     return Err("Unexpected huge page in private userspace");
                 }
                 let l1_phys = e2.addr();
                 let l1 = &mut *((offset + l1_phys.as_u64()) as *mut PageTable);
-                for e1 in l1.iter_mut() {
+                for (i1, e1) in l1.iter_mut().enumerate() {
                     if e1.flags().contains(PageTableFlags::PRESENT | PageTableFlags::BIT_9) {
-                        user_free_frame(PhysFrame::containing_address(e1.addr()));
+                        let va = (1u64 << 30) | ((i2 as u64) << 21) | ((i1 as u64) << 12);
+                        if !cow_vas.contains(&va) {
+                            user_free_frame(PhysFrame::containing_address(e1.addr()));
+                        }
                     }
                     e1.set_unused();
                 }
@@ -584,7 +596,27 @@ pub fn destroy_user_address_space(cr3: u64) -> Result<(), &'static str> {
         user_free_frame(PhysFrame::containing_address(l3_phys));
         user_free_frame(PhysFrame::containing_address(PhysAddr::new(cr3)));
     }
-    COW_PAGES.lock().retain(|&(c, _), _| c != cr3);
+    let frames_to_free: Vec<PhysFrame> = {
+        let mut guard = COW_PAGES.lock();
+        let keys: Vec<(u64, u64)> = guard
+            .pages
+            .keys()
+            .copied()
+            .filter(|&(c, _)| c == cr3)
+            .collect();
+        let mut to_free = Vec::new();
+        for key in keys {
+            if let Some(phys) = guard.pages.remove(&key) {
+                if let Some(frame) = cow_decrement_ref(&mut guard, phys) {
+                    to_free.push(frame);
+                }
+            }
+        }
+        to_free
+    };
+    for frame in frames_to_free {
+        user_free_frame(frame);
+    }
     Ok(())
 }
 
@@ -725,18 +757,50 @@ pub fn map_user_region_in_cr3(cr3: u64, virt: u64, len: u64, writable: bool) -> 
 // Faz 37: Copy-on-Write (CoW) & Demand Paging Subsystem
 // -----------------------------------------------------------------------------
 
-static COW_PAGES: crate::sync::IrqMutex<alloc::collections::BTreeMap<(u64, u64), PhysAddr>> = crate::sync::IrqMutex::new(alloc::collections::BTreeMap::new());
+struct CowState {
+    pages: alloc::collections::BTreeMap<(u64, u64), PhysAddr>,
+    refcounts: alloc::collections::BTreeMap<PhysAddr, usize>,
+}
+
+static COW_PAGES: crate::sync::IrqMutex<CowState> = crate::sync::IrqMutex::new(CowState {
+    pages: alloc::collections::BTreeMap::new(),
+    refcounts: alloc::collections::BTreeMap::new(),
+});
+
+fn cow_decrement_ref(state: &mut CowState, phys: PhysAddr) -> Option<PhysFrame> {
+    if let Some(cnt) = state.refcounts.get_mut(&phys) {
+        if *cnt > 1 {
+            *cnt -= 1;
+            return None;
+        }
+        state.refcounts.remove(&phys);
+        return Some(PhysFrame::containing_address(phys));
+    }
+    None
+}
 
 /// Registers a virtual page as Copy-on-Write for a given CR3.
 pub fn register_cow_page(cr3: u64, virt: u64, original_phys: PhysAddr) {
     let page_aligned = virt & !0xFFFu64;
-    COW_PAGES.lock().insert((cr3, page_aligned), original_phys);
+    let to_free = {
+        let mut guard = COW_PAGES.lock();
+        let prev = guard.pages.insert((cr3, page_aligned), original_phys);
+        if prev == Some(original_phys) {
+            None
+        } else {
+            *guard.refcounts.entry(original_phys).or_insert(0) += 1;
+            prev.and_then(|old| cow_decrement_ref(&mut guard, old))
+        }
+    };
+    if let Some(frame) = to_free {
+        user_free_frame(frame);
+    }
 }
 
 /// Checks if a page fault at `virt` in `cr3` is an active CoW page.
 pub fn is_cow_page(cr3: u64, virt: u64) -> bool {
     let page_aligned = virt & !0xFFFu64;
-    COW_PAGES.lock().contains_key(&(cr3, page_aligned))
+    COW_PAGES.lock().pages.contains_key(&(cr3, page_aligned))
 }
 
 /// Resolves a Copy-on-Write page fault: allocates a private frame, copies the content,
@@ -744,10 +808,15 @@ pub fn is_cow_page(cr3: u64, virt: u64) -> bool {
 pub fn handle_cow_fault(cr3: u64, fault_virt: u64) -> Result<(), &'static str> {
     let page_aligned = fault_virt & !0xFFFu64;
     let old_phys = {
-        let mut guard = COW_PAGES.lock();
-        guard.remove(&(cr3, page_aligned)).ok_or("Not a tracked CoW page")?
+        let guard = COW_PAGES.lock();
+        guard
+            .pages
+            .get(&(cr3, page_aligned))
+            .copied()
+            .ok_or("Not a tracked CoW page")?
     };
 
+    // Allocate new_frame BEFORE removing from COW_PAGES so OOM never loses CoW tracking.
     let new_frame = user_alloc_frame().ok_or("No physical memory for CoW duplication")?;
     let phys_offset = unsafe { PHYS_OFFSET };
 
@@ -783,6 +852,16 @@ pub fn handle_cow_fault(cr3: u64, fault_virt: u64) -> Result<(), &'static str> {
             Ok(tlb) => {
                 tlb.flush();
                 crate::smp::tlb_shootdown(page_aligned, 1);
+                let to_free = {
+                    let mut guard = COW_PAGES.lock();
+                    guard
+                        .pages
+                        .remove(&(cr3, page_aligned))
+                        .and_then(|phys| cow_decrement_ref(&mut guard, phys))
+                };
+                if let Some(frame) = to_free {
+                    user_free_frame(frame);
+                }
                 Ok(())
             }
             Err(_) => {

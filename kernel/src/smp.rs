@@ -41,6 +41,7 @@ pub struct PerCpuBlock {
     pub online: core::sync::atomic::AtomicBool,
     pub ticks_left: core::sync::atomic::AtomicU32,
     pub preemption_enabled: core::sync::atomic::AtomicBool,
+    pub preempt_disable: core::sync::atomic::AtomicUsize,
     pub irq_locks_held: core::sync::atomic::AtomicUsize,
     pub irq_restore_if: core::sync::atomic::AtomicBool,
     pub need_resched: core::sync::atomic::AtomicBool,
@@ -60,6 +61,7 @@ impl PerCpuBlock {
             online: core::sync::atomic::AtomicBool::new(false),
             ticks_left: core::sync::atomic::AtomicU32::new(5),
             preemption_enabled: core::sync::atomic::AtomicBool::new(false),
+            preempt_disable: core::sync::atomic::AtomicUsize::new(0),
             irq_locks_held: core::sync::atomic::AtomicUsize::new(0),
             irq_restore_if: core::sync::atomic::AtomicBool::new(false),
             need_resched: core::sync::atomic::AtomicBool::new(false),
@@ -275,6 +277,33 @@ pub static TLB_SHOOTDOWN: TlbShootdownRequest = TlbShootdownRequest {
 // incoming IPIs without AB-BA deadlock.
 pub static TLB_SHOOTDOWN_LOCK: Mutex<()> = Mutex::new(());
 
+struct PreemptGuard {
+    cpu_block: Option<&'static PerCpuBlock>,
+}
+
+impl PreemptGuard {
+    #[inline]
+    fn new() -> Self {
+        let cpu_block = if GS_INITIALIZED.load(Ordering::Acquire) {
+            let block = this_cpu();
+            block.preempt_disable.fetch_add(1, Ordering::AcqRel);
+            Some(block)
+        } else {
+            None
+        };
+        Self { cpu_block }
+    }
+}
+
+impl Drop for PreemptGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(block) = self.cpu_block {
+            block.preempt_disable.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
 /// Sends an EOI (End of Interrupt) to the Local APIC (lockless).
 #[inline]
 pub fn lapic_eoi() {
@@ -375,6 +404,7 @@ pub fn tlb_shootdown(start_virt: u64, pages: usize) -> usize {
         return 0;
     }
 
+    let _preempt = PreemptGuard::new();
     let _lock = TLB_SHOOTDOWN_LOCK.lock();
 
     // A deferred IF=0 request is pending: upgrade this transaction to a full flush.
