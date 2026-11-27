@@ -210,6 +210,7 @@ pub fn run() {
     smp_live_ipi_tlb_shootdown_regression();
     smp_ap_pinned_execution_regression();
     smp_ap_preemption_regression();
+    real_bin_elfs_regression();
     crate::regression_harden::run();
 
     crate::serial_println!("[REGRESSION] ALL PASS");
@@ -1445,6 +1446,32 @@ fn smp_ap_preemption_regression() {
         "AP CPU 1 preemption regression leaked physical frames"
     );
     crate::serial_println!("[REGRESSION] PASS AP CPU 1 preemption (2 pinned tasks)");
+}
+
+fn real_bin_elfs_regression() {
+    let baseline = memory::get_memory_stats().0;
+    for path in ["/bin/hello", "/bin/echo", "/bin/cat", "/bin/ls"] {
+        let elf_bytes = crate::fs::read_file_from_path(path)
+            .expect("read_file_from_path failed for /bin binary");
+        let pid = process::exec_elf_proc(path, &elf_bytes)
+            .expect("exec_elf_proc failed for /bin binary");
+        let status = process::waitpid(pid)
+            .expect("waitpid failed for /bin binary");
+        assert_eq!(status, 0, "non-zero exit status for {}", path);
+        assert!(
+            x86_64::instructions::interrupts::are_enabled(),
+            "waitpid left interrupts disabled after {}",
+            path
+        );
+        dispose(pid);
+        assert_eq!(
+            memory::get_memory_stats().0,
+            baseline,
+            "physical frame leak after running {}",
+            path
+        );
+    }
+    crate::serial_println!("[REGRESSION] PASS /bin/{{hello,echo,cat,ls}} Ring-3 ELF execution");
 }
 
 
