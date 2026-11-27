@@ -13,7 +13,6 @@ Bu liste CI kontrol scripti (`tools/check_deps.sh`) tarafından beyaz liste (whi
 | `kernel/src/interrupts.rs` | `crate::mouse` | PS/2 mouse kesme işleyicisi doğrudan sürücüyü çağırıyor | Faz 4 / Faz 5 (User-space input driver) |
 | `kernel/src/task/keyboard.rs` | `crate::keyboard` | PS/2 klavye kuyruğu ve tuş durumu sorgulaması | Faz 4 / Faz 5 (User-space input driver) |
 | `kernel/src/task/keyboard.rs` | `crate::vga_buffer` | GUI / CLI moduna göre ekran çıktısı yönlendirmesi | Faz 5 (User-space display server) |
-| `kernel/src/task/process.rs` | `crate::pci` | Sürücü başlatma sırasında PCI tarama | Faz 5 (PCI bus driver service) |
 | `kernel/src/iommu.rs` | `crate::pci` | IOMMU donanım aygıt eşleme için PCI tarama | Faz 2 (Driver isolation) |
 | `kernel/src/klog.rs` | `crate::vga_buffer` | Erken çekirdek panik/log ekran çıktısı | Faz 2 (Early console buffer) |
 | `kernel/src/syscall.rs` | `crate::vga_buffer` | `SYS_WRITE` stdout (fd 1/2) VGA tamponuna yazdırma | Faz 3 (VFS / FD abstraction) |
@@ -35,11 +34,11 @@ Bu liste CI kontrol scripti (`tools/check_deps.sh`) tarafından beyaz liste (whi
 
 | Kaynak Dosya | Hedef Modül | Gerekçe / Mevcut Durum | Çözüleceği Faz |
 |---|---|---|---|
-| `kernel/src/task/process.rs` | `crate::surface` | Süreç sonlanmasında ve `spawn_live_demo_app`'ta yüzey temizleme/oluşturma | Faz 5 (Compositor service) |
-| `kernel/src/task/process.rs` | `crate::wm` | Süreç pencere temizleme ve pencere oluşturma | Faz 5 (Window manager service) |
-| `kernel/src/task/process.rs` | `crate::input` | Süreç giriş kuyruğu temizleme | Faz 5 (Input server) |
-| `kernel/src/task/process.rs` | `crate::terminal_app` | `spawn_desktop_v1_apps` içinde terminal başlatma | Faz 5 (Ring 3 user apps) |
-| `kernel/src/task/process.rs` | `crate::files_app` | `spawn_desktop_v1_apps` içinde dosya yöneticisi başlatma | Faz 5 (Ring 3 user apps) |
+| `kernel/src/task/process/lifecycle.rs` | `crate::surface` | Süreç sonlanmasında ve `PendingProcess::drop`'ta yüzey temizleme | Faz 5 (Compositor service) |
+| `kernel/src/task/process/lifecycle.rs` | `crate::wm` | Süreç sonlanmasında pencere temizleme | Faz 5 (Window manager service) |
+| `kernel/src/task/process/lifecycle.rs` | `crate::input` | Süreç giriş kuyruğu temizleme | Faz 5 (Input server) |
+| `kernel/src/task/process/stress.rs` | `crate::terminal_app` | `spawn_desktop_v1_apps` içinde terminal başlatma | Faz 5 (Ring 3 user apps) |
+| `kernel/src/task/process/stress.rs` | `crate::files_app` | `spawn_desktop_v1_apps` içinde dosya yöneticisi başlatma | Faz 5 (Ring 3 user apps) |
 | `kernel/src/task/keyboard.rs` | `crate::input` | Klavye giriş olaylarını doğrudan compositor input kuyruğuna iletme | Faz 5 (Input delivery IPC) |
 | `kernel/src/syscall.rs` | `crate::surface` | `SYS_CREATE_SURFACE`, `SYS_PRESENT_SURFACE`, `SYS_DESTROY_SURFACE` | Faz 5 (Compositor IPC) |
 | `kernel/src/syscall.rs` | `crate::wm` | `SYS_CREATE_WINDOW`, `SYS_DESTROY_WINDOW`, `SYS_MOVE_WINDOW` vb. | Faz 5 (Window manager IPC) |
