@@ -16127,3 +16127,107 @@ pub mod perf_histogram;
 
 #[path = "../../kernel/src/surface_raster.rs"]
 pub mod surface_raster;
+
+#[cfg(test)]
+mod ipc_abi_fix_tests {
+    use core::mem::{align_of, offset_of, size_of};
+
+    #[test]
+    fn test_input_event_abi_layout_matches_spark_abi() {
+        assert_eq!(
+            size_of::<libspark::event::InputEvent>(),
+            size_of::<spark_abi::input::InputEvent>()
+        );
+        assert_eq!(size_of::<libspark::event::InputEvent>(), 32);
+        assert_eq!(
+            align_of::<libspark::event::InputEvent>(),
+            align_of::<spark_abi::input::InputEvent>()
+        );
+        assert_eq!(
+            offset_of!(libspark::event::InputEvent, kind),
+            offset_of!(spark_abi::input::InputEvent, kind)
+        );
+        assert_eq!(
+            offset_of!(libspark::event::InputEvent, keycode),
+            offset_of!(spark_abi::input::InputEvent, keycode)
+        );
+        assert_eq!(
+            offset_of!(libspark::event::InputEvent, modifiers),
+            offset_of!(spark_abi::input::InputEvent, modifiers)
+        );
+        assert_eq!(
+            offset_of!(libspark::event::InputEvent, mouse_x),
+            offset_of!(spark_abi::input::InputEvent, mouse_x)
+        );
+        assert_eq!(
+            offset_of!(libspark::event::InputEvent, mouse_y),
+            offset_of!(spark_abi::input::InputEvent, mouse_y)
+        );
+        assert_eq!(
+            offset_of!(libspark::event::InputEvent, buttons),
+            offset_of!(spark_abi::input::InputEvent, buttons)
+        );
+        assert_eq!(
+            offset_of!(libspark::event::InputEvent, timestamp_ms),
+            offset_of!(spark_abi::input::InputEvent, timestamp_ms)
+        );
+
+        // Verify wire bytes roundtrip between spark_abi::input::InputEvent and libspark::event::InputEvent
+        let abi_ev = spark_abi::input::InputEvent {
+            kind: spark_abi::input::EVENT_MOUSE_DOWN,
+            keycode: 0x1e,
+            modifiers: 3,
+            mouse_x: 123,
+            mouse_y: -45,
+            buttons: 1,
+            timestamp_ms: 0x0102_0304_0506_0708,
+        };
+        let wire: [u8; 32] = unsafe { core::mem::transmute(abi_ev) };
+        let lib_ev: libspark::event::InputEvent =
+            unsafe { core::ptr::read_unaligned(wire.as_ptr() as *const libspark::event::InputEvent) };
+        assert_eq!(lib_ev.kind, abi_ev.kind);
+        assert_eq!(lib_ev.keycode, abi_ev.keycode);
+        assert_eq!(lib_ev.modifiers, abi_ev.modifiers);
+        assert_eq!(lib_ev.mouse_x, abi_ev.mouse_x);
+        assert_eq!(lib_ev.mouse_y, abi_ev.mouse_y);
+        assert_eq!(lib_ev.buttons, abi_ev.buttons);
+        assert_eq!(lib_ev.timestamp_ms, abi_ev.timestamp_ms);
+
+        // LegacyInputEvent (SYS_POLL_EVENT) remains 32 bytes with expected offsets
+        assert_eq!(size_of::<libspark::event::LegacyInputEvent>(), 32);
+        assert_eq!(offset_of!(libspark::event::LegacyInputEvent, event_type), 0);
+        assert_eq!(offset_of!(libspark::event::LegacyInputEvent, mouse_x), 8);
+        assert_eq!(offset_of!(libspark::event::LegacyInputEvent, mouse_y), 12);
+        assert_eq!(offset_of!(libspark::event::LegacyInputEvent, timestamp), 16);
+    }
+
+    #[test]
+    fn test_syscall_cap_alloc_and_remove_entry() {
+        use crate::cap::{self, ObjectKind};
+        use crate::syscall_cap::{
+            alloc_and_insert_cap_in_table, find_fd_in_table, remove_entry_from_table, seed_stdio,
+        };
+
+        cap::init();
+        let mut table = alloc::vec::Vec::new();
+        seed_stdio(&mut table).unwrap();
+
+        let h1 = cap::create_object(ObjectKind::Memory).unwrap();
+        let h2 = cap::create_object(ObjectKind::Memory).unwrap();
+
+        let fd1 = alloc_and_insert_cap_in_table(&mut table, h1, 1000).expect("fd1");
+        assert_eq!(fd1, 1000);
+        let fd2 = alloc_and_insert_cap_in_table(&mut table, h2, 1000).expect("fd2");
+        assert_eq!(fd2, 1001);
+
+        assert_eq!(find_fd_in_table(&table, fd1), Some(h1));
+        assert_eq!(find_fd_in_table(&table, fd2), Some(h2));
+
+        assert!(remove_entry_from_table(&mut table, fd1, h1));
+        assert_eq!(find_fd_in_table(&table, fd1), None);
+        assert!(!remove_entry_from_table(&mut table, fd1, h1));
+
+        let _ = cap::close(h1);
+        let _ = cap::close(h2);
+    }
+}

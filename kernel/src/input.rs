@@ -93,7 +93,17 @@ pub struct InputEvent {
 }
 
 // 32-byte wire-format ABI doğrulaması
-const _: () = assert!(core::mem::size_of::<InputEvent>() == 32);
+const _: () = {
+    assert!(core::mem::size_of::<InputEvent>() == 32);
+    assert!(core::mem::offset_of!(InputEvent, event_type) == 0);
+    assert!(core::mem::offset_of!(InputEvent, modifiers) == 1);
+    assert!(core::mem::offset_of!(InputEvent, key_code) == 2);
+    assert!(core::mem::offset_of!(InputEvent, mouse_button) == 3);
+    assert!(core::mem::offset_of!(InputEvent, wheel_delta) == 4);
+    assert!(core::mem::offset_of!(InputEvent, mouse_x) == 8);
+    assert!(core::mem::offset_of!(InputEvent, mouse_y) == 12);
+    assert!(core::mem::offset_of!(InputEvent, timestamp) == 16);
+};
 
 pub const MAX_QUEUE_CAPACITY: usize = 64;
 

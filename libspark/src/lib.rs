@@ -433,6 +433,87 @@ pub mod ipc {
         }
     }
 
+    /// IPC uç noktasına mesaj ve opsiyonel capability FD'si gönderir.
+    /// `mode`: `TransferMode::None`, `TransferMode::Transfer` (1), `TransferMode::Lend` (2).
+    pub fn send_with_cap(
+        ep_id: u32,
+        data: &[u8],
+        attach_fd: u32,
+        mode: TransferMode,
+    ) -> Result<(), ErrorCode> {
+        let mode_val = match mode {
+            TransferMode::None => 0u64,
+            TransferMode::Transfer => 1u64,
+            TransferMode::Lend => 2u64,
+        };
+        let ret = unsafe {
+            raw_syscall5(
+                SYS_IPC_SEND,
+                ep_id as u64,
+                data.as_ptr() as u64,
+                data.len() as u64,
+                attach_fd as u64,
+                mode_val,
+            ) as i64
+        };
+        if ret == 0 {
+            Ok(())
+        } else {
+            Err(ErrorCode::from_i64(ret))
+        }
+    }
+
+    /// IPC uç noktasından non-blocking mesaj ve capability alır.
+    /// Başarılıysa `(payload_len, out_cap, cap_status)` döner:
+    /// - `out_cap`: `[fd, generation]` (8 bayt LE; capability yoksa veya geçersizse `[0, 0]`)
+    /// - `cap_status`: `0` (OK / yok), `1` (CAP_REVOKED), `2` (CAP_INVALID)
+    pub fn try_recv_with_cap(
+        ep_id: u32,
+        buf: &mut [u8],
+    ) -> Result<(usize, [u32; 2], u32), ErrorCode> {
+        let mut out_cap = [0u32; 2];
+        let mut cap_status: u32 = 0;
+        let ret = unsafe {
+            raw_syscall5(
+                SYS_IPC_TRY_RECV,
+                ep_id as u64,
+                buf.as_mut_ptr() as u64,
+                buf.len() as u64,
+                out_cap.as_mut_ptr() as u64,
+                &mut cap_status as *mut u32 as u64,
+            ) as i64
+        };
+        if ret >= 0 {
+            Ok((ret as usize, out_cap, cap_status))
+        } else {
+            Err(ErrorCode::from_i64(ret))
+        }
+    }
+
+    /// IPC uç noktasından blocking mesaj ve capability alır.
+    pub fn recv_with_cap(
+        ep_id: u32,
+        buf: &mut [u8],
+    ) -> Result<(usize, [u32; 2], u32), ErrorCode> {
+        let mut out_cap = [0u32; 2];
+        let mut cap_status: u32 = 0;
+        let ret = unsafe {
+            raw_syscall5(
+                SYS_IPC_RECV,
+                ep_id as u64,
+                buf.as_mut_ptr() as u64,
+                buf.len() as u64,
+                out_cap.as_mut_ptr() as u64,
+                &mut cap_status as *mut u32 as u64,
+            ) as i64
+        };
+        if ret >= 0 {
+            Ok((ret as usize, out_cap, cap_status))
+        } else {
+            Err(ErrorCode::from_i64(ret))
+        }
+    }
+
     /// Bekleyen IPC isteğini iptal eder
     pub fn cancel(ep_id: u32) -> Result<(), ErrorCode> {
         let ret = unsafe { raw_syscall1(SYS_IPC_CANCEL, ep_id as u64) as i64 };
@@ -659,8 +740,8 @@ pub mod gui {
 
         pub fn handle_event(&mut self, ev: &crate::event::InputEvent) -> bool {
             let inside = self.bounds.contains(ev.mouse_x, ev.mouse_y);
-            match ev.event_type {
-                3 => { // MouseMove
+            match ev.kind {
+                crate::event::EVENT_MOUSE_MOVE => { // MouseMove
                     let new_state = if inside { ButtonState::Hover } else { ButtonState::Normal };
                     if self.state != new_state {
                         self.state = new_state;
@@ -718,6 +799,12 @@ pub mod gui {
 pub mod event {
     use super::*;
 
+    pub use spark_abi::input::{
+        EVENT_KEY_DOWN, EVENT_KEY_UP, EVENT_MOUSE_DOWN, EVENT_MOUSE_MOVE, EVENT_MOUSE_SCROLL,
+        EVENT_MOUSE_UP, INPUT_OP_POLL_EVENT, INPUT_OP_REGISTER_CLIENT, INPUT_OP_SEND_EVENT,
+        INPUT_OP_SET_FOCUS, InputEvent, InputRequest, InputResponse,
+    };
+
     #[repr(u8)]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum EventType {
@@ -730,9 +817,12 @@ pub mod event {
         MouseWheel = 6,
     }
 
+    /// Legacy `SYS_POLL_EVENT` (`kernel::input::InputEvent`, `legacy-desktop` feature)
+    /// wire-format yapısı. IPC tabanlı Input Service olayları için `InputEvent`
+    /// (`spark_abi::input::InputEvent`) kullanılır.
     #[repr(C)]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct InputEvent {
+    pub struct LegacyInputEvent {
         pub event_type: u8,
         pub modifiers: u8,
         pub key_code: u8,
@@ -745,11 +835,32 @@ pub mod event {
         pub _padding: [u8; 8],
     }
 
-    /// Sıradaki olayı okur (Non-blocking)
+    const _: () = {
+        assert!(core::mem::size_of::<InputEvent>() == 32);
+        assert!(core::mem::offset_of!(InputEvent, kind) == 0);
+        assert!(core::mem::offset_of!(InputEvent, keycode) == 4);
+        assert!(core::mem::offset_of!(InputEvent, modifiers) == 8);
+        assert!(core::mem::offset_of!(InputEvent, mouse_x) == 12);
+        assert!(core::mem::offset_of!(InputEvent, mouse_y) == 16);
+        assert!(core::mem::offset_of!(InputEvent, buttons) == 20);
+        assert!(core::mem::offset_of!(InputEvent, timestamp_ms) == 24);
+
+        assert!(core::mem::size_of::<LegacyInputEvent>() == 32);
+        assert!(core::mem::offset_of!(LegacyInputEvent, event_type) == 0);
+        assert!(core::mem::offset_of!(LegacyInputEvent, modifiers) == 1);
+        assert!(core::mem::offset_of!(LegacyInputEvent, key_code) == 2);
+        assert!(core::mem::offset_of!(LegacyInputEvent, mouse_button) == 3);
+        assert!(core::mem::offset_of!(LegacyInputEvent, wheel_delta) == 4);
+        assert!(core::mem::offset_of!(LegacyInputEvent, mouse_x) == 8);
+        assert!(core::mem::offset_of!(LegacyInputEvent, mouse_y) == 12);
+        assert!(core::mem::offset_of!(LegacyInputEvent, timestamp) == 16);
+    };
+
+    /// Sıradaki olayı IPC üzerinden okur (Non-blocking, `spark_abi::input::InputEvent` ABI)
     pub fn poll(ep_id: u32) -> Option<InputEvent> {
-        let mut buf = [0u8; 32];
+        let mut buf = [0u8; core::mem::size_of::<InputEvent>()];
         match ipc::try_recv(ep_id, &mut buf) {
-            Ok(len) if len >= 32 => {
+            Ok(len) if len >= core::mem::size_of::<InputEvent>() => {
                 let ev = unsafe { core::ptr::read_unaligned(buf.as_ptr() as *const InputEvent) };
                 Some(ev)
             }
@@ -757,18 +868,42 @@ pub mod event {
         }
     }
 
-    /// Olay gelene kadar çekirdek seviyesinde bekler (Blocking IPC - TD-MED-2)
+    /// Olay gelene kadar çekirdek seviyesinde bekler (Blocking IPC, `spark_abi::input::InputEvent` ABI)
     pub fn next(ep_id: u32) -> InputEvent {
-        let mut buf = [0u8; 32];
+        let mut buf = [0u8; core::mem::size_of::<InputEvent>()];
         loop {
             match ipc::recv(ep_id, &mut buf) {
-                Ok(len) if len >= 32 => {
+                Ok(len) if len >= core::mem::size_of::<InputEvent>() => {
                     return unsafe { core::ptr::read_unaligned(buf.as_ptr() as *const InputEvent) };
                 }
                 _ => {
                     process::yield_cpu();
                 }
             }
+        }
+    }
+
+    /// Legacy `SYS_POLL_EVENT` syscall sarmalayıcısı (`legacy-desktop` feature).
+    pub fn poll_syscall() -> Result<Option<LegacyInputEvent>, ErrorCode> {
+        let mut ev = LegacyInputEvent {
+            event_type: 0,
+            modifiers: 0,
+            key_code: 0,
+            mouse_button: 0,
+            wheel_delta: 0,
+            _reserved: [0; 3],
+            mouse_x: 0,
+            mouse_y: 0,
+            timestamp: 0,
+            _padding: [0; 8],
+        };
+        let ret = unsafe {
+            raw_syscall1(SYS_POLL_EVENT, &mut ev as *mut LegacyInputEvent as u64) as i64
+        };
+        match ret {
+            1 => Ok(Some(ev)),
+            0 => Ok(None),
+            _ => Err(ErrorCode::from_i64(ret)),
         }
     }
 }

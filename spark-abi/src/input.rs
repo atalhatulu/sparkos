@@ -27,6 +27,17 @@ pub struct InputEvent {
     pub timestamp_ms: u64,
 }
 
+const _: () = {
+    assert!(core::mem::size_of::<InputEvent>() == 32);
+    assert!(core::mem::offset_of!(InputEvent, kind) == 0);
+    assert!(core::mem::offset_of!(InputEvent, keycode) == 4);
+    assert!(core::mem::offset_of!(InputEvent, modifiers) == 8);
+    assert!(core::mem::offset_of!(InputEvent, mouse_x) == 12);
+    assert!(core::mem::offset_of!(InputEvent, mouse_y) == 16);
+    assert!(core::mem::offset_of!(InputEvent, buttons) == 20);
+    assert!(core::mem::offset_of!(InputEvent, timestamp_ms) == 24);
+};
+
 impl InputEvent {
     pub const fn empty() -> Self {
         Self {

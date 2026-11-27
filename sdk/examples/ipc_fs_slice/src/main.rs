@@ -1,7 +1,10 @@
 #![no_std]
 #![no_main]
 
-use libspark::{fd, ipc, println, process, raw_syscall0, raw_syscall3, SYS_FORK, SYS_READ, SYS_WRITE};
+use libspark::{
+    fd, ipc, println, process, raw_syscall0, raw_syscall3, TransferMode, SYS_FORK, SYS_READ,
+    SYS_WRITE,
+};
 
 const KERNEL_BAD_PTR: u64 = 0xFFFF_8000_0000_0000;
 
@@ -35,6 +38,76 @@ pub extern "C" fn _start() -> ! {
         process::exit(13);
     }
     println!("[SLICE] PASS ipc roundtrip (ep={})", ep_id);
+
+    // 1b. IPC TransferMode::Transfer capability registration & zero-leak check
+    let cap_ep_a = match ipc::create_endpoint(4) {
+        Ok(id) => id,
+        Err(e) => {
+            println!("[SLICE] FAIL create cap_ep_a: {:?}", e);
+            process::exit(14);
+        }
+    };
+    if let Err(e) = ipc::send_with_cap(ep_id, b"XFER1", cap_ep_a, TransferMode::Transfer) {
+        println!("[SLICE] FAIL send_with_cap XFER1: {:?}", e);
+        process::exit(15);
+    }
+    let mut xfer_buf = [0u8; 16];
+    let (xfer_len, [recv_fd, recv_gen], cap_status) = match ipc::try_recv_with_cap(ep_id, &mut xfer_buf) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("[SLICE] FAIL try_recv_with_cap XFER1: {:?}", e);
+            process::exit(16);
+        }
+    };
+    if xfer_len != 5 || &xfer_buf[..5] != b"XFER1" || cap_status != 0 || recv_fd < 1000 || recv_gen == 0 {
+        println!(
+            "[SLICE] FAIL XFER1 invalid cap recv len={} status={} fd={} gen={}",
+            xfer_len, cap_status, recv_fd, recv_gen
+        );
+        process::exit(17);
+    }
+    // Re-transfer the received FD to prove it was registered in receiver's cap_table
+    if let Err(e) = ipc::send_with_cap(ep_id, b"XFER2", recv_fd, TransferMode::Transfer) {
+        println!("[SLICE] FAIL re-transfer recv_fd {}: {:?}", recv_fd, e);
+        process::exit(18);
+    }
+    // Drop the second transferred cap via out_cap_ptr == 0 (must not leak CapSlot)
+    let drop_len = match ipc::try_recv(ep_id, &mut xfer_buf) {
+        Ok(n) => n,
+        Err(e) => {
+            println!("[SLICE] FAIL try_recv(out_cap_ptr=0) XFER2: {:?}", e);
+            process::exit(19);
+        }
+    };
+    if drop_len != 5 || &xfer_buf[..5] != b"XFER2" {
+        println!("[SLICE] FAIL XFER2 payload mismatch");
+        process::exit(19);
+    }
+    // Also transfer a live cap, receive into cap_table, and leave it open on exit
+    // so destroy_process_cspace reclamation is verified by kernel active_slot_count().
+    let cap_ep_b = match ipc::create_endpoint(4) {
+        Ok(id) => id,
+        Err(e) => {
+            println!("[SLICE] FAIL create cap_ep_b: {:?}", e);
+            process::exit(14);
+        }
+    };
+    if let Err(e) = ipc::send_with_cap(ep_id, b"XFER3", cap_ep_b, TransferMode::Transfer) {
+        println!("[SLICE] FAIL send_with_cap XFER3: {:?}", e);
+        process::exit(15);
+    }
+    let (l3, [recv_fd_b, gen_b], s3) = match ipc::try_recv_with_cap(ep_id, &mut xfer_buf) {
+        Ok(v) => v,
+        Err(e) => {
+            println!("[SLICE] FAIL try_recv_with_cap XFER3: {:?}", e);
+            process::exit(16);
+        }
+    };
+    if l3 != 5 || &xfer_buf[..5] != b"XFER3" || s3 != 0 || recv_fd_b < 1000 || gen_b == 0 {
+        println!("[SLICE] FAIL XFER3 invalid cap recv");
+        process::exit(17);
+    }
+    println!("[SLICE] PASS ipc cap transfer & out_cap_ptr=0 drop (fd={}, fd_b={})", recv_fd, recv_fd_b);
 
     // 2. SPFS file lifecycle: open(/etc/hostname, O_RDONLY) -> read -> compare "sparkos\n" -> close
     let host_fd = match fd::open("/etc/hostname", fd::O_RDONLY) {
