@@ -89,7 +89,8 @@ pub fn mem_create(pages: usize, flags: u32, pid: u64) -> cap::Result<CapHandle> 
     let handle = match cap::create_object(ObjectKind::MemObject) {
         Ok(h) => h,
         Err(e) => {
-            // obj drop ile hem ayrılan sayfaları hem de kotayı tek sefer iade eder
+            drop(store);
+            drop(obj);
             return Err(e);
         }
     };
@@ -97,6 +98,8 @@ pub fn mem_create(pages: usize, flags: u32, pid: u64) -> cap::Result<CapHandle> 
     let (_, obj_idx) = match cap::object_identity(handle) {
         Ok(info) => info,
         Err(e) => {
+            drop(store);
+            drop(obj);
             let _ = cap::revoke(handle);
             let _ = cap::close(handle);
             return Err(e);
@@ -115,20 +118,28 @@ pub fn mem_destroy(handle: CapHandle, _caller_pid: u64) -> cap::Result<()> {
     cap::check_rights(handle, Rights::DESTROY)?;
     let (_, obj_idx) = cap::object_identity(handle)?;
 
-    let mut store = MEM_OBJECT_STORE.lock();
-    let obj = store.get_mut(&obj_idx).ok_or(CapError::NotFound)?;
+    let mut removed_obj: Option<MemObject> = None;
+    let mut should_revoke = false;
+    {
+        let mut store = MEM_OBJECT_STORE.lock();
+        let obj = store.get_mut(&obj_idx).ok_or(CapError::NotFound)?;
 
-    if !obj.destroyed {
-        obj.destroyed = true;
+        if !obj.destroyed {
+            obj.destroyed = true;
+        }
+
+        if obj.mapped_vaddrs.is_empty() && obj.ref_count <= 1 {
+            removed_obj = store.remove(&obj_idx);
+            should_revoke = true;
+        } else if obj.ref_count > 0 {
+            obj.ref_count -= 1;
+        }
     }
-
-    if obj.mapped_vaddrs.is_empty() && obj.ref_count <= 1 {
-        store.remove(&obj_idx); // Drop çalışır ve frames serbest kalır
+    // Drop MemObject outside MEM_OBJECT_STORE (IF=1) so Drop doesn't nest IrqMutex -> SCHEDULER/USER_FRAME_ALLOC.
+    drop(removed_obj);
+    if should_revoke {
         let _ = cap::revoke(handle);
-    } else if obj.ref_count > 0 {
-        obj.ref_count -= 1;
     }
-    drop(store);
 
     let _ = cap::close(handle);
     Ok(())
@@ -173,18 +184,24 @@ pub fn mem_map(handle: CapHandle, target_pid: u64, target_vaddr: u64, writable: 
         proc.user_cr3
     };
 
-    let mut mapped_count = 0;
+    let mut mapped_count = 0usize;
+    let mut map_err = false;
     for (i, frame_addr) in obj.frames.iter().enumerate() {
         let v = target_vaddr + (i as u64) * 4096;
         let p = *frame_addr;
         if let Err(_) = crate::memory::map_user_phys_range_in_cr3(target_cr3, v, p, 1, writable) {
-            for j in 0..mapped_count {
-                let unmap_v = target_vaddr + (j as u64) * 4096;
-                let _ = crate::memory::unmap_user_phys_range_in_cr3(target_cr3, unmap_v, 1);
-            }
-            return Err(CapError::Exhausted);
+            map_err = true;
+            break;
         }
         mapped_count += 1;
+    }
+
+    if map_err {
+        drop(store);
+        if mapped_count > 0 {
+            let _ = crate::memory::unmap_user_phys_range_in_cr3(target_cr3, target_vaddr, mapped_count as u64);
+        }
+        return Err(CapError::Exhausted);
     }
 
     obj.mapped_vaddrs.push((target_pid, target_vaddr));
@@ -197,30 +214,35 @@ pub fn mem_unmap(handle: CapHandle, target_pid: u64, target_vaddr: u64) -> cap::
     cap::check_rights(handle, Rights::MAP)?;
     let (_, obj_idx) = cap::object_identity(handle)?;
 
-    let mut store = MEM_OBJECT_STORE.lock();
-    let obj = store.get_mut(&obj_idx).ok_or(CapError::NotFound)?;
+    let (pages, removed_obj) = {
+        let mut store = MEM_OBJECT_STORE.lock();
+        let obj = store.get_mut(&obj_idx).ok_or(CapError::NotFound)?;
 
-    let pos = obj.mapped_vaddrs.iter().position(|&(p, v)| p == target_pid && v == target_vaddr)
-        .ok_or(CapError::NotFound)?;
-    let pages = obj.pages;
-    obj.mapped_vaddrs.remove(pos);
+        let pos = obj.mapped_vaddrs.iter().position(|&(p, v)| p == target_pid && v == target_vaddr)
+            .ok_or(CapError::NotFound)?;
+        let pages = obj.pages;
+        obj.mapped_vaddrs.remove(pos);
 
-    if obj.ref_count > 0 {
-        obj.ref_count -= 1;
-    }
+        if obj.ref_count > 0 {
+            obj.ref_count -= 1;
+        }
+
+        let removed = if obj.destroyed && obj.mapped_vaddrs.is_empty() && obj.ref_count <= 1 {
+            store.remove(&obj_idx)
+        } else {
+            None
+        };
+        (pages, removed)
+    };
 
     if let Some(target_cr3) = crate::task::process::SCHEDULER.lock().get_process(target_pid).map(|p| p.user_cr3) {
-        if target_cr3 != 0 {
-            for i in 0..pages {
-                let v = target_vaddr + (i as u64) * 4096;
-                let _ = crate::memory::unmap_user_phys_range_in_cr3(target_cr3, v, 1);
-            }
+        if target_cr3 != 0 && pages > 0 {
+            let _ = crate::memory::unmap_user_phys_range_in_cr3(target_cr3, target_vaddr, pages as u64);
         }
     }
 
-    if obj.destroyed && obj.mapped_vaddrs.is_empty() && obj.ref_count <= 1 {
-        store.remove(&obj_idx);
-    }
+    // Drop MemObject outside MEM_OBJECT_STORE (IF=1).
+    drop(removed_obj);
 
     Ok(())
 }

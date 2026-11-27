@@ -20,15 +20,19 @@ const USER_STACK_TOP: u64 = memory::USER_STACK_TOP; // 0x7FFF_0000
 ///
 /// On failure (e.g. the user frame allocator has not been seeded) returns
 /// `Err(())` so callers can fall back to a degraded path.
-fn map_user_image(virt: u64, bytes: &[u8], writable: bool) -> Result<u64, ()> {
+fn map_user_image(virt: u64, bytes: &[u8], writable: bool) -> Result<u64, &'static str> {
     let bytes_needed = bytes.len().max(1);
-    let pages = (bytes_needed + 4095) / 4096;
-    memory::map_user_range(virt, pages as u64, writable).map_err(|_| ())?;
-    unsafe {
-        core::ptr::write_bytes(virt as *mut u8, 0, pages * 4096);
-        if !bytes.is_empty() {
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), virt as *mut u8, bytes.len());
-        }
+    let end = virt
+        .checked_add(bytes_needed as u64)
+        .ok_or("user image virtual range overflow")?;
+    let start = virt & !4095;
+    let pages = (end - start + 4095) / 4096;
+    memory::map_user_range(start, pages, writable)?;
+    // Write via PHYS_OFFSET so SMAP (AC=0) and CR0.WP (read-only code pages)
+    // never fault on direct user virtual address writes.
+    memory::write_user_region_in_cr3(0, start, &[], pages * 4096);
+    if !bytes.is_empty() {
+        memory::write_user_region_in_cr3(0, virt, bytes, bytes.len() as u64);
     }
     Ok(virt)
 }
@@ -55,10 +59,9 @@ pub fn execute_ring3_app() {
 
     let code_ptr = match map_user_image(USER_CODE_BASE, &user_code, false) {
         Ok(p) => p,
-        Err(_) => {
-            // Fallback: legacy kernel-heap mapping (still marked user-accessible).
-            unsafe { crate::memory::set_user_accessible(user_code.as_ptr() as u64, 4096); }
-            user_code.as_ptr() as u64
+        Err(e) => {
+            crate::serial_println!("[USER_MODE] HATA: user code haritalanamadi: {}", e);
+            return;
         }
     };
 
@@ -66,12 +69,9 @@ pub fn execute_ring3_app() {
     let stack_base = USER_STACK_TOP - 4096;
     let stack_top = match map_user_image(stack_base, &[], true) {
         Ok(_) => USER_STACK_TOP,
-        Err(_) => {
-            // Fallback: kernel-heap stack, marked user-accessible.
-            let mut s = Vec::<u8>::with_capacity(4096);
-            s.resize(4096, 0);
-            unsafe { crate::memory::set_user_accessible(s.as_ptr() as u64, 4096); }
-            s.as_ptr() as u64 + 4096
+        Err(e) => {
+            crate::serial_println!("[USER_MODE] HATA: user stack haritalanamadi: {}", e);
+            return;
         }
     };
 
@@ -141,21 +141,13 @@ pub fn exec_elf(elf_bytes: &[u8]) -> Result<(), &'static str> {
     // Multi-Segment Loading: Her PT_LOAD segmentini ilgili vaddr'a haritala
     for seg in &elf.segments {
         let is_writable = (seg.flags & crate::elf::PF_W) != 0;
-        let _ = map_user_image(seg.vaddr, &seg.data, is_writable);
+        map_user_image(seg.vaddr, &seg.data, is_writable)?;
     }
 
     // Kullanici stack'ini dedicated region'a haritala.
     let stack_base = USER_STACK_TOP - 4096;
-    let stack_top = match map_user_image(stack_base, &[], true) {
-        Ok(_) => USER_STACK_TOP,
-        Err(_) => {
-            let mut user_stack = Vec::<u8>::with_capacity(4096);
-            user_stack.resize(4096, 0);
-            let sp = user_stack.as_ptr() as u64;
-            unsafe { crate::memory::set_user_accessible(sp, 4096); }
-            sp + 4096
-        }
-    };
+    map_user_image(stack_base, &[], true)?;
+    let stack_top = USER_STACK_TOP;
 
     let user_data = crate::gdt::GDT.1.user_data_selector.0;
     let user_code_sel = crate::gdt::GDT.1.user_code_selector.0;

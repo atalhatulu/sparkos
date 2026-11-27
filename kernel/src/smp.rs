@@ -329,11 +329,60 @@ pub fn handle_reschedule_ipi() {
     block.need_resched.store(true, Ordering::Release);
 }
 
+/// Set when a shootdown was requested with IF=0: only the local TLB was flushed
+/// and a full remote flush still has to be broadcast once interrupts are enabled.
+pub static DEFERRED_TLB_SHOOTDOWN: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn flush_local_tlb(start_virt: u64, pages: usize) {
+    if pages == 0 {
+        x86_64::instructions::tlb::flush_all();
+    } else {
+        for p in 0..pages {
+            let addr = x86_64::VirtAddr::new(start_virt + (p as u64) * 4096);
+            x86_64::instructions::tlb::flush(addr);
+        }
+    }
+}
+
+/// Broadcasts a pending deferred (full) remote TLB flush if one is queued and
+/// the caller runs with IF=1. No-op otherwise. Returns remote ACKs received.
+pub fn flush_deferred_tlb_shootdown() -> usize {
+    if !DEFERRED_TLB_SHOOTDOWN.load(Ordering::Acquire)
+        || !x86_64::instructions::interrupts::are_enabled()
+    {
+        return 0;
+    }
+    // tlb_shootdown consumes the deferred flag and upgrades to a full flush.
+    tlb_shootdown(0, 0)
+}
+
 /// Initiates an IPI-based TLB shootdown across all online CPUs (heap-free).
 /// Local core is flushed immediately; remote cores are notified via IPI and spin-waited for ACK.
 /// Returns the number of remote ACKs received.
+///
+/// IF=0 callers (e.g. `#PF` CoW resolution, IrqMutex holders) never take
+/// `TLB_SHOOTDOWN_LOCK` or spin for remote ACKs: a remote CPU holding the lock
+/// would wait for our ACK while we wait for its lock -> deadlock. They flush the
+/// local TLB only and queue `DEFERRED_TLB_SHOOTDOWN`, which the next IF=1
+/// `tlb_shootdown()` / `schedule()` broadcasts as a full flush.
 pub fn tlb_shootdown(start_virt: u64, pages: usize) -> usize {
+    if !x86_64::instructions::interrupts::are_enabled() {
+        flush_local_tlb(start_virt, pages);
+        if online_ap_count() > 0 {
+            DEFERRED_TLB_SHOOTDOWN.store(true, Ordering::Release);
+        }
+        return 0;
+    }
+
     let _lock = TLB_SHOOTDOWN_LOCK.lock();
+
+    // A deferred IF=0 request is pending: upgrade this transaction to a full flush.
+    let (start_virt, pages) = if DEFERRED_TLB_SHOOTDOWN.swap(false, Ordering::AcqRel) {
+        (0, 0)
+    } else {
+        (start_virt, pages)
+    };
 
     // 1. Flush on local CPU
     if pages == 0 {

@@ -162,6 +162,15 @@ pub fn register_endpoint_owner(ep_id: u32, pid: u32) {
     ENDPOINT_OWNERS.lock().insert(ep_id, pid);
 }
 
+/// Rolls back an endpoint created by `create_raw_endpoint` when insertion into
+/// the caller's `cap_table` fails.
+pub fn cleanup_unregistered_endpoint(ep_id: u32, ep_root: CapHandle) {
+    ENDPOINTS.lock().remove(&ep_id);
+    ENDPOINT_OWNERS.lock().remove(&ep_id);
+    let _ = cap::revoke(ep_root);
+    let _ = cap::close(ep_root);
+}
+
 /// Bir sürecin sahip olduğu tüm endpoint'leri kapatır (hangup).
 /// - Endpoint ENDPOINTS tablosundan silinir (sonraki send çağrıları NotFound döner).
 /// - Bu endpoint'e bağlı tüm IRQ kesme bağları deterministik olarak kaldırılır.

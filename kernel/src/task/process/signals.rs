@@ -33,8 +33,13 @@ pub fn send_signal(target_pid: u64, sig: u32) -> Result<(), &'static str> {
     let mut s = SCHEDULER.lock();
     let p = s.table.get_mut(&target_pid).ok_or("Process not found")?;
 
-    if p.state == ProcessState::Terminated || p.state == ProcessState::Reaped || p.exited {
-        return Err("Process already terminated");
+    if p.state == ProcessState::Exiting
+        || p.state == ProcessState::Terminated
+        || p.state == ProcessState::Reaped
+        || p.exited
+        || p.reaped
+    {
+        return Err("Process already terminating or terminated");
     }
 
     match sig {

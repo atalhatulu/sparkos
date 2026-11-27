@@ -6,7 +6,8 @@ use core::sync::atomic::Ordering;
 
 use super::scheduler::{
     ap_idle_ctx_ptr, ap_idle_stack_top, arm_quantum, idle_forever, jump_to_initial,
-    remove_process_from_ready, schedule, set_pending_finish_switch, sync_iopb_for_process_for_cpu,
+    remove_process_from_ready, schedule, set_pending_exit_finish, set_pending_finish_switch,
+    sync_iopb_for_process_for_cpu,
 };
 use super::wait_queue::BlockReason;
 use super::{
@@ -24,7 +25,7 @@ fn insert_process_locked(s: &mut Scheduler, name: &str) -> u64 {
         let reaped_pids: Vec<u64> = s
             .table
             .iter()
-            .filter(|(_, p)| p.state == ProcessState::Terminated && p.reaped)
+            .filter(|(_, p)| p.state == ProcessState::Terminated && p.reaped && p.on_cpu.is_none())
             .map(|(&pid, _)| pid)
             .collect();
         for r_pid in reaped_pids {
@@ -72,6 +73,7 @@ impl Drop for PendingProcess {
         #[cfg(feature = "legacy-desktop")]
         crate::surface::cleanup_surfaces_for_pid(pid);
         let _ = release_process_address_space(pid);
+        crate::fd::cleanup_process_fds(pid);
         let mut sched = SCHEDULER.lock();
         sched.ready.retain(|&x| x != pid);
         if let Some(p) = sched.get_process_mut(pid) {
@@ -156,7 +158,7 @@ fn spawn_kernel_process_inner(
             r15: 0,
             rsp: kstack_top - 8,
             rip: kernel_thread_stub as *const () as usize as u64,
-            cr3: 0, // kernel threads run in the shared kernel address space
+            cr3: super::shared_kernel_cr3().unwrap_or(0), // kernel threads run in the shared kernel address space
             rflags: 0x2,
         };
         s.ready.push_back(pid);
@@ -204,7 +206,7 @@ pub fn create_user_process(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn create_user_process_with_caps_inner(
+fn try_create_user_process_with_caps_inner(
     name: &str,
     user_rip: u64,
     user_rsp: u64,
@@ -213,7 +215,7 @@ fn create_user_process_with_caps_inner(
     user_ss: u16,
     extra_caps: Vec<(u32, crate::cap::CapHandle)>,
     cpu_affinity: Option<usize>,
-) -> u64 {
+) -> Result<u64, &'static str> {
     let pid = {
         let mut s = SCHEDULER.lock();
         let pid = insert_process_locked(&mut s, name);
@@ -227,8 +229,15 @@ fn create_user_process_with_caps_inner(
         p.user_cs = user_cs;
         p.user_ss = user_ss;
         // Asama 2 (B1): user process doğduğu anda stdio (0/1/2) + process-exec seed'le.
-        // Aksi halde SYS_WRITE fd 1/2 dahil tüm fd syscall'lar EACCES döner (sistem kullanılamaz).
-        let _ = crate::syscall_cap::seed_new_process(&mut p.cap_table);
+        if crate::syscall_cap::seed_new_process(&mut p.cap_table).is_err() {
+            crate::cap::destroy_process_cspace(&mut p.cap_table);
+            s.purge_pid(pid);
+            drop(s);
+            for (_, cap) in extra_caps {
+                let _ = crate::cap::close(cap);
+            }
+            return Err("Failed to seed process capabilities");
+        }
         // Aşama 5.2: servise özel provision'lu capability'ler (seed'den sonra,
         // SERVICE_DEVICE_FD fd'sinde). Ep_id slot'ları bunlarla çakışamaz.
         p.cap_table.extend(extra_caps);
@@ -242,7 +251,7 @@ fn create_user_process_with_caps_inner(
             r15: 0,
             rsp: kstack_top - 8,
             rip: user_process_stub as *const () as usize as u64,
-            cr3: 0, // kernel CR3 during trampoline; enter_user_current loads user_cr3 right before iretq
+            cr3: super::shared_kernel_cr3().unwrap_or(0), // kernel CR3 during trampoline; enter_user_current loads user_cr3 right before iretq
             rflags: 0x2,
         };
         s.ready.push_back(pid);
@@ -251,7 +260,31 @@ fn create_user_process_with_caps_inner(
     crate::task::PROCESS_LIST.lock().insert(pid, name.to_string());
     crate::ktrace::log_trace(crate::klog::LogLevel::Info, format_args!("PROC_SPAWN pid={} name={}", pid, name));
     notify_pinned_cpu_if_remote(cpu_affinity);
-    pid
+    Ok(pid)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_user_process_with_caps_inner(
+    name: &str,
+    user_rip: u64,
+    user_rsp: u64,
+    user_cr3: u64,
+    user_cs: u16,
+    user_ss: u16,
+    extra_caps: Vec<(u32, crate::cap::CapHandle)>,
+    cpu_affinity: Option<usize>,
+) -> u64 {
+    try_create_user_process_with_caps_inner(
+        name,
+        user_rip,
+        user_rsp,
+        user_cr3,
+        user_cs,
+        user_ss,
+        extra_caps,
+        cpu_affinity,
+    )
+    .expect("create_user_process_with_caps_inner: seed_new_process failed")
 }
 
 /// `create_user_process`'in servis-varyantı: seed'den SONRA ek capability'ler
@@ -454,41 +487,23 @@ pub fn exit_current() -> ! {
     x86_64::instructions::interrupts::disable();
     let mut killed_pid = None;
     let mut exited_pid = None;
-    let mut wake_parent_cpu: Option<usize> = None;
     let mut next_log: Option<(bool, u64, u64, u64)> = None;
     let next_ctx_val: RegisterContext = {
         let mut s = SCHEDULER.lock();
         if let Some(pid) = s.current_for_cpu(cpu_id) {
             s.ready.retain(|&x| x != pid);
-            let (parent_pid, is_user) = if let Some(p) = s.table.get_mut(&pid) {
+            let is_user = if let Some(p) = s.table.get_mut(&pid) {
                 p.state = ProcessState::Terminated;
                 p.exited = true;
-                p.on_cpu = None;
+                // Keep p.on_cpu = Some(cpu_id) across jump_to_initial!
+                // finish_switch_for_cpu() on the NEW stack clears p.on_cpu = None
+                // and wakes the waiting parent so peer CPUs cannot reap/free our stack early.
                 exited_pid = Some(pid);
                 p.allowed_ports = None;
-                (p.parent_pid, p.is_user)
+                p.is_user
             } else {
-                (None, false)
+                false
             };
-
-            if let Some(parent_pid) = parent_pid {
-                if let Some(parent) = s.table.get_mut(&parent_pid) {
-                    let should_wake = match parent.block_reason {
-                        Some(BlockReason::WaitPid(waited_child)) => waited_child == pid,
-                        _ => parent.state == ProcessState::Blocked,
-                    };
-                    if should_wake {
-                        parent.state = ProcessState::Ready;
-                        parent.block_reason = None;
-                        if let Some(aff) = parent.cpu_affinity {
-                            if aff >= 1 && aff != cpu_id {
-                                wake_parent_cpu = Some(aff);
-                            }
-                        }
-                        s.ready.push_back(parent_pid);
-                    }
-                }
-            }
             if !is_user {
                 killed_pid = Some(pid);
             }
@@ -537,9 +552,6 @@ pub fn exit_current() -> ! {
             }
         }
     };
-    if let Some(target_cpu) = wake_parent_cpu {
-        crate::smp::send_reschedule_ipi(target_cpu);
-    }
     if let Some(epid) = exited_pid {
         crate::ktrace::log_trace(crate::klog::LogLevel::Info, format_args!("PROC_EXIT pid={}", epid));
     }
@@ -554,6 +566,7 @@ pub fn exit_current() -> ! {
         crate::task::KILLED_PROCESSES.lock().push(kpid);
     }
     set_pending_finish_switch(cpu_id, None);
+    set_pending_exit_finish(cpu_id, exited_pid);
     jump_to_initial(&next_ctx_val);
 }
 
@@ -562,11 +575,12 @@ pub fn waitpid(child_pid: u64) -> Result<u64, &'static str> {
     loop {
         let mut s = SCHEDULER.lock();
         let curr = s.current();
-        let (is_reaped, is_term, exit_code) = {
+        let (is_reaped, is_term, on_cpu, exit_code) = {
             let p = s.table.get(&child_pid).ok_or("Process not found")?;
             (
                 p.state == ProcessState::Reaped || p.reaped,
                 p.state == ProcessState::Terminated || p.exited,
+                p.on_cpu.is_some(),
                 p.exit_code,
             )
         };
@@ -575,7 +589,7 @@ pub fn waitpid(child_pid: u64) -> Result<u64, &'static str> {
             return Err("Already reaped");
         }
 
-        if is_term {
+        if is_term && !on_cpu {
             if let Some(p) = s.table.get_mut(&child_pid) {
                 p.state = ProcessState::Reaped;
                 p.reaped = true;
@@ -724,16 +738,23 @@ fn exec_elf_proc_with_caps_on_cpu(
     };
 
     let stack_top = crate::memory::USER_STACK_TOP;
-    let pid = create_user_process_with_caps_inner(
+    let user_cr3 = address_space.commit();
+    let pid = match try_create_user_process_with_caps_inner(
         name,
         actual_entry,
         stack_top,
-        address_space.commit(),
+        user_cr3,
         crate::gdt::GDT.1.user_code_selector.0,
         crate::gdt::GDT.1.user_data_selector.0,
         extra_caps,
         cpu_affinity,
-    );
+    ) {
+        Ok(pid) => pid,
+        Err(e) => {
+            let _ = crate::memory::destroy_user_address_space(user_cr3);
+            return Err(e);
+        }
+    };
     serial_spawn("[EXEC]", pid, name);
     Ok(pid)
 }

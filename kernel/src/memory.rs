@@ -183,8 +183,14 @@ pub fn map_user_page(virt: u64, writable: bool) -> Result<u64, &'static str> {
                 tlb.flush();
                 Ok(virt)
             }
-            Err(x86_64::structures::paging::mapper::MapToError::PageAlreadyMapped(_)) => Ok(virt),
-            Err(_) => Err("failed to map user page"),
+            Err(x86_64::structures::paging::mapper::MapToError::PageAlreadyMapped(_)) => {
+                user_free_frame(frame);
+                Ok(virt)
+            }
+            Err(_) => {
+                user_free_frame(frame);
+                Err("failed to map user page")
+            }
         }
     }
 }
@@ -578,6 +584,7 @@ pub fn destroy_user_address_space(cr3: u64) -> Result<(), &'static str> {
         user_free_frame(PhysFrame::containing_address(l3_phys));
         user_free_frame(PhysFrame::containing_address(PhysAddr::new(cr3)));
     }
+    COW_PAGES.lock().retain(|&(c, _), _| c != cr3);
     Ok(())
 }
 
@@ -778,7 +785,10 @@ pub fn handle_cow_fault(cr3: u64, fault_virt: u64) -> Result<(), &'static str> {
                 crate::smp::tlb_shootdown(page_aligned, 1);
                 Ok(())
             }
-            Err(_) => Err("Failed to remap CoW page"),
+            Err(_) => {
+                user_free_frame(new_frame);
+                Err("Failed to remap CoW page")
+            }
         }
     }
 }
