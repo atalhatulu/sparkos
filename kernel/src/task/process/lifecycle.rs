@@ -381,6 +381,7 @@ pub fn exit_current() -> ! {
     let next_ctx: *const RegisterContext = {
         let mut s = SCHEDULER.lock();
         if let Some(pid) = s.current_for_cpu(cpu_id) {
+            s.ready.retain(|&x| x != pid);
             let (parent_pid, is_user) = if let Some(p) = s.table.get_mut(&pid) {
                 p.state = ProcessState::Terminated;
                 p.exited = true;
@@ -409,11 +410,13 @@ pub fn exit_current() -> ! {
                 killed_pid = Some(pid);
             }
         }
-        match s.ready.pop_front() {
+        match s.pop_next_ready(cpu_id) {
             Some(pid) => {
                 s.set_current_for_cpu(cpu_id, Some(pid));
                 if let Some(p) = s.table.get_mut(&pid) {
-                    p.state = ProcessState::Running;
+                    if p.state != ProcessState::Exiting {
+                        p.state = ProcessState::Running;
+                    }
                     p.on_cpu = Some(cpu_id);
                     p.check_stack_canary();
                     crate::gdt::set_tss_rsp0_for_cpu(cpu_id, p.kernel_stack_top());
@@ -534,13 +537,9 @@ pub fn current_process_info_noalloc() -> Option<(u64, [u8; 32], usize)> {
     })
 }
 
-/// `exec` — load an ELF into a fresh user process with its own address space.
-///
-/// Mirrors the (single-segment) load strategy of `user::exec_elf`: maps the
-/// first loadable segment at `USER_ADDR_BASE` and a stack below
-/// `USER_STACK_TOP`, all inside a freshly cloned page table so the new process
-/// gets genuine CR3 isolation. Returns the new pid.
-pub fn exec_elf_proc(name: &str, elf_bytes: &[u8]) -> Result<u64, &'static str> {
+fn load_elf_address_space(
+    elf_bytes: &[u8],
+) -> Result<(u64, crate::memory::AddressSpaceBuilder), &'static str> {
     let elf = crate::elf::parse_elf(elf_bytes).map_err(|e| match e {
         crate::elf::ElfError::FileTooSmall => "File too small to be ELF",
         crate::elf::ElfError::InvalidMagic => "Invalid ELF magic",
@@ -573,15 +572,45 @@ pub fn exec_elf_proc(name: &str, elf_bytes: &[u8]) -> Result<u64, &'static str> 
     let stack_base = crate::memory::USER_STACK_TOP - 4096;
     crate::memory::map_user_region_in_cr3(cr3, stack_base, 4096, true)?;
 
-    let actual_entry = elf.entry_point;
+    Ok((elf.entry_point, address_space))
+}
+
+/// `exec` — load an ELF into a fresh user process with its own address space.
+///
+/// Mirrors the (single-segment) load strategy of `user::exec_elf`: maps the
+/// first loadable segment at `USER_ADDR_BASE` and a stack below
+/// `USER_STACK_TOP`, all inside a freshly cloned page table so the new process
+/// gets genuine CR3 isolation. Returns the new pid.
+pub fn exec_elf_proc(name: &str, elf_bytes: &[u8]) -> Result<u64, &'static str> {
+    exec_elf_proc_with_caps(name, elf_bytes, Vec::new())
+}
+
+/// Variant of [`exec_elf_proc`] that provisions attenuated capabilities into
+/// the spawned Ring-3 process's `cap_table` alongside stdio and exec caps.
+pub fn exec_elf_proc_with_caps(
+    name: &str,
+    elf_bytes: &[u8],
+    extra_caps: Vec<(u32, crate::cap::CapHandle)>,
+) -> Result<u64, &'static str> {
+    let (actual_entry, address_space) = match load_elf_address_space(elf_bytes) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            for (_, cap) in extra_caps {
+                let _ = crate::cap::close(cap);
+            }
+            return Err(e);
+        }
+    };
+
     let stack_top = crate::memory::USER_STACK_TOP;
-    let pid = create_user_process(
+    let pid = create_user_process_with_caps(
         name,
         actual_entry,
         stack_top,
         address_space.commit(),
         crate::gdt::GDT.1.user_code_selector.0,
         crate::gdt::GDT.1.user_data_selector.0,
+        extra_caps,
     );
     serial_spawn("[EXEC]", pid, name);
     Ok(pid)
