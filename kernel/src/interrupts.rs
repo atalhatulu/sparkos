@@ -67,6 +67,9 @@ pub fn init_idt() {
     // Multi-Core SMP Reschedule IPI Handler (Faz 30 Adım 2)
     idt[RESCHEDULE_IPI_VECTOR].set_handler_fn(reschedule_ipi_handler);
 
+    // Local APIC Spurious Interrupt Vector (no EOI per Intel SDM)
+    idt[SPURIOUS_APIC_VECTOR].set_handler_fn(spurious_apic_handler);
+
     // Store in static, then load into IDTR
     *IDT.lock() = Some(idt);
     let guard = IDT.lock();
@@ -91,6 +94,7 @@ pub fn load_cpu_idt() {
 
 pub const TLB_SHOOTDOWN_VECTOR: u8 = 0xFD;
 pub const RESCHEDULE_IPI_VECTOR: u8 = 0xFC;
+pub const SPURIOUS_APIC_VECTOR: u8 = 0xFF;
 
 /// Clears `RFLAGS.DF` and (when hardware SMAP is active) `RFLAGS.AC` on kernel
 /// entry so hostile Ring-3 flags cannot bypass SMAP and interrupted `SmapGuard`
@@ -115,7 +119,13 @@ extern "x86-interrupt" fn tlb_shootdown_handler(_stack_frame: InterruptStackFram
 
 extern "x86-interrupt" fn reschedule_ipi_handler(_stack_frame: InterruptStackFrame) {
     sanitize_flags_on_entry();
+    crate::smp::handle_reschedule_ipi();
     crate::smp::lapic_eoi();
+}
+
+extern "x86-interrupt" fn spurious_apic_handler(_stack_frame: InterruptStackFrame) {
+    sanitize_flags_on_entry();
+    // Per Intel SDM Vol. 3A 10.9, spurious interrupts must NOT send LAPIC EOI.
 }
 
 pub fn init_pic() {

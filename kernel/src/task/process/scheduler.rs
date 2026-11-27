@@ -3,13 +3,14 @@
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
 use core::arch::naked_asm;
+use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::lifecycle::kernel_thread_stub;
-use super::wait_queue::{poll_sleeping_processes_locked, WaitQueue, EARLIEST_SLEEP_TICK};
+use super::wait_queue::{poll_sleeping_processes_locked, BlockReason, WaitQueue, EARLIEST_SLEEP_TICK};
 use super::{
     capture_shared_kernel_cr3, Process, ProcessState, RegisterContext, KERNEL_STACK_SIZE,
-    QUANTUM_TICKS, SCHEDULER,
+    QUANTUM_TICKS, SCHEDULER, STACK_CANARY,
 };
 
 /// Total scheduler timer ticks (preemptive clock).
@@ -20,6 +21,109 @@ pub static TICKS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 /// Reference to the dynamically-allocated idle kernel-stack array. Kept so the
 /// idle process's `ctx.rsp` stays valid for the kernel's lifetime.
 static IDLE_STACK: spin::Once<Box<[u8]>> = spin::Once::new();
+
+#[repr(transparent)]
+struct SyncCtxCell(UnsafeCell<RegisterContext>);
+unsafe impl Sync for SyncCtxCell {}
+
+impl SyncCtxCell {
+    const fn new() -> Self {
+        Self(UnsafeCell::new(RegisterContext::zeroed()))
+    }
+}
+
+/// Per-CPU AP idle stacks (for CPU >= 1). Never shared with BSP pid 0.
+static AP_IDLE_STACKS: spin::Once<[Option<Box<[u8]>>; crate::gdt::MAX_CPUS]> = spin::Once::new();
+
+/// Per-CPU AP idle saved kernel contexts (for CPU >= 1).
+static AP_IDLE_CTXS: [SyncCtxCell; crate::gdt::MAX_CPUS] = [
+    SyncCtxCell::new(), SyncCtxCell::new(), SyncCtxCell::new(), SyncCtxCell::new(),
+    SyncCtxCell::new(), SyncCtxCell::new(), SyncCtxCell::new(), SyncCtxCell::new(),
+];
+
+/// Per-CPU scratch context buffer for switch_context() so saving the outgoing
+/// process context never writes into a BTreeMap node after releasing SCHEDULER.
+static SAVED_SWITCH_CTXS: [SyncCtxCell; crate::gdt::MAX_CPUS] = [
+    SyncCtxCell::new(), SyncCtxCell::new(), SyncCtxCell::new(), SyncCtxCell::new(),
+    SyncCtxCell::new(), SyncCtxCell::new(), SyncCtxCell::new(), SyncCtxCell::new(),
+];
+
+const NO_PENDING_PID: u64 = u64::MAX;
+
+static PENDING_FINISH_SWITCH: [AtomicU64; crate::gdt::MAX_CPUS] = [
+    AtomicU64::new(NO_PENDING_PID), AtomicU64::new(NO_PENDING_PID),
+    AtomicU64::new(NO_PENDING_PID), AtomicU64::new(NO_PENDING_PID),
+    AtomicU64::new(NO_PENDING_PID), AtomicU64::new(NO_PENDING_PID),
+    AtomicU64::new(NO_PENDING_PID), AtomicU64::new(NO_PENDING_PID),
+];
+
+#[inline]
+pub fn ap_idle_stack_top(cpu_id: usize) -> Option<u64> {
+    if cpu_id == 0 || cpu_id >= crate::gdt::MAX_CPUS {
+        return None;
+    }
+    AP_IDLE_STACKS.get().and_then(|stacks| {
+        stacks[cpu_id]
+            .as_ref()
+            .map(|s| (s.as_ptr() as u64 + s.len() as u64) & !0xFu64)
+    })
+}
+
+pub fn check_ap_idle_stack_canary(cpu_id: usize) -> bool {
+    if cpu_id == 0 || cpu_id >= crate::gdt::MAX_CPUS {
+        return true;
+    }
+    if let Some(Some(stack)) = AP_IDLE_STACKS.get().map(|stacks| stacks[cpu_id].as_ref()) {
+        if stack.len() >= 8 {
+            let canary = u64::from_ne_bytes(stack[0..8].try_into().unwrap());
+            return canary == STACK_CANARY;
+        }
+    }
+    true
+}
+
+#[inline]
+pub(super) fn ap_idle_ctx_ptr(cpu_id: usize) -> *const RegisterContext {
+    AP_IDLE_CTXS[cpu_id].0.get() as *const RegisterContext
+}
+
+#[inline]
+pub(super) fn ap_idle_ctx_mut_ptr(cpu_id: usize) -> *mut RegisterContext {
+    AP_IDLE_CTXS[cpu_id].0.get()
+}
+
+#[inline]
+pub(super) fn saved_switch_ctx_mut_ptr(cpu_id: usize) -> *mut RegisterContext {
+    SAVED_SWITCH_CTXS[cpu_id].0.get()
+}
+
+#[inline]
+pub(super) fn set_pending_finish_switch(cpu_id: usize, prev_pid: Option<u64>) {
+    if cpu_id < crate::gdt::MAX_CPUS {
+        PENDING_FINISH_SWITCH[cpu_id].store(prev_pid.unwrap_or(NO_PENDING_PID), Ordering::Release);
+    }
+}
+
+/// Completes post-switch cleanup for `cpu_id` while `IF=0` on the target stack:
+/// persists the saved context from `SAVED_SWITCH_CTXS[cpu_id]` into `prev.ctx`
+/// and clears `prev.on_cpu` so another CPU can safely schedule `prev`.
+pub(super) fn finish_switch_for_cpu(cpu_id: usize) {
+    if cpu_id >= crate::gdt::MAX_CPUS {
+        return;
+    }
+    let prev = PENDING_FINISH_SWITCH[cpu_id].swap(NO_PENDING_PID, Ordering::AcqRel);
+    if prev != NO_PENDING_PID {
+        let saved_ctx = unsafe { *SAVED_SWITCH_CTXS[cpu_id].0.get() };
+        let mut s = SCHEDULER.lock();
+        let curr = s.current_for_cpu(cpu_id);
+        if let Some(p) = s.table.get_mut(&prev) {
+            if p.on_cpu == Some(cpu_id) && curr != Some(prev) {
+                p.ctx = saved_ctx;
+                p.on_cpu = None;
+            }
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Scheduler data & SMP Foundation (Task 5A)
@@ -156,13 +260,17 @@ impl Scheduler {
         self.ready.retain(|&p| p != pid);
     }
 
-    /// Pop the next process eligible to run on `cpu_id`, dropping stale
-    /// non-runnable entries and stripping duplicate `pid` entries from `ready`.
-    pub(super) fn pop_next_ready(&mut self, cpu_id: usize) -> Option<u64> {
+    /// Shared ready-queue popper: when `pinned_only` is true (used by AP cores),
+    /// only processes explicitly pinned to `cpu_id` are selected, keeping general
+    /// `cpu_affinity == None` tasks on BSP (`cpu_id == 0`).
+    fn pop_next_ready_filtered(&mut self, cpu_id: usize, pinned_only: bool) -> Option<u64> {
         let mut attempts = self.ready.len();
         while attempts > 0 {
             attempts -= 1;
             let candidate = self.ready.pop_front()?;
+            if candidate == 0 {
+                continue;
+            }
             let Some(p) = self.table.get(&candidate) else {
                 continue;
             };
@@ -178,16 +286,30 @@ impl Scheduler {
                     continue;
                 }
             }
-            if let Some(aff_cpu) = p.cpu_affinity {
-                if aff_cpu != cpu_id {
-                    self.ready.push_back(candidate);
-                    continue;
-                }
+            let aff_ok = if pinned_only {
+                p.cpu_affinity == Some(cpu_id)
+            } else {
+                p.cpu_affinity.map(|c| c == cpu_id).unwrap_or(true)
+            };
+            if !aff_ok {
+                self.ready.push_back(candidate);
+                continue;
             }
             self.ready.retain(|&x| x != candidate);
             return Some(candidate);
         }
         None
+    }
+
+    /// Pop the next runnable process explicitly pinned to `cpu_id`.
+    pub(super) fn pop_next_pinned_ready(&mut self, cpu_id: usize) -> Option<u64> {
+        self.pop_next_ready_filtered(cpu_id, true)
+    }
+
+    /// Pop the next process eligible to run on `cpu_id`, dropping stale
+    /// non-runnable entries and stripping duplicate `pid` entries from `ready`.
+    pub(super) fn pop_next_ready(&mut self, cpu_id: usize) -> Option<u64> {
+        self.pop_next_ready_filtered(cpu_id, cpu_id >= 1)
     }
 
     pub fn is_exited(&self, pid: u64) -> bool {
@@ -223,6 +345,19 @@ pub(super) fn alloc_idle() {
     // space; remember it for `exit_current`.
     capture_shared_kernel_cr3();
     IDLE_STACK.call_once(|| alloc::vec![0u8; KERNEL_STACK_SIZE].into_boxed_slice());
+    AP_IDLE_STACKS.call_once(|| {
+        core::array::from_fn(|cpu_id| {
+            if cpu_id >= 1 && crate::smp::is_cpu_online(cpu_id) {
+                let mut stack = alloc::vec![0u8; KERNEL_STACK_SIZE].into_boxed_slice();
+                if stack.len() >= 8 {
+                    stack[0..8].copy_from_slice(&STACK_CANARY.to_ne_bytes());
+                }
+                Some(stack)
+            } else {
+                None
+            }
+        })
+    });
     let stack_top =
         IDLE_STACK.get().unwrap().as_ptr() as u64 + KERNEL_STACK_SIZE as u64;
     let mut p = Process::new("idle");
@@ -239,7 +374,7 @@ pub(super) fn alloc_idle() {
         rsp: stack_top,
         rip: kernel_thread_stub as *const () as usize as u64,
         cr3: 0, // idle runs in the shared kernel address space
-        rflags: 0x202,
+        rflags: 0x2,
     };
     let mut s = SCHEDULER.lock();
     if !s.table.contains_key(&0) {
@@ -364,23 +499,139 @@ pub fn sync_iopb_for_process(ports: Option<(u16, u16)>) {
     sync_iopb_for_process_for_cpu(crate::smp::current_cpu_id(), ports);
 }
 
+#[inline]
+fn send_wake_reschedule_ipis(wake_cpu_mask: u8, current_cpu_id: usize) {
+    if wake_cpu_mask == 0 {
+        return;
+    }
+    for target_cpu in 1..crate::gdt::MAX_CPUS {
+        if target_cpu != current_cpu_id && (wake_cpu_mask & (1 << target_cpu)) != 0 {
+            crate::smp::send_reschedule_ipi(target_cpu);
+        }
+    }
+}
+
+fn collect_waking_sleep_cpus(s: &Scheduler, current_tick: u64) -> u8 {
+    let mut mask = 0u8;
+    let mut curr = unsafe { *s.sleep_queue.head.get() };
+    while let Some(pid) = curr {
+        let Some(p) = s.table.get(&pid) else {
+            break;
+        };
+        if let Some(BlockReason::Sleep(target)) = p.block_reason {
+            if current_tick >= target {
+                if let Some(c) = p.cpu_affinity {
+                    if c >= 1 && c < crate::gdt::MAX_CPUS {
+                        mask |= 1u8 << c;
+                    }
+                }
+            }
+        }
+        curr = p.wait_next;
+    }
+    mask
+}
+
+/// Attempts to dispatch a runnable pinned process on AP `cpu_id` (>= 1).
+/// Must be called with `IF=0`. Returns `false` (still `IF=0`) when no pinned
+/// process is runnable; returns `true` (still `IF=0`, after switching out and
+/// eventually resuming `AP_IDLE_CTXS[cpu_id]`) when a process ran.
+fn ap_try_dispatch_locked_irqs_off(cpu_id: usize) -> bool {
+    if cpu_id == 0 || cpu_id >= crate::gdt::MAX_CPUS {
+        return false;
+    }
+    crate::smp::PER_CPU_BLOCKS[cpu_id]
+        .need_resched
+        .store(false, Ordering::Release);
+
+    let mut s = SCHEDULER.lock();
+    let Some(pid) = s.pop_next_pinned_ready(cpu_id) else {
+        return false;
+    };
+
+    s.set_current_for_cpu(cpu_id, Some(pid));
+    let (next_ctx_val, ports) = {
+        let Some(p) = s.table.get_mut(&pid) else {
+            s.set_current_for_cpu(cpu_id, None);
+            return false;
+        };
+        if p.state != ProcessState::Exiting {
+            p.state = ProcessState::Running;
+        }
+        p.on_cpu = Some(cpu_id);
+        p.check_stack_canary();
+        crate::gdt::set_tss_rsp0_for_cpu(cpu_id, p.kernel_stack_top());
+        (p.ctx, p.allowed_ports)
+    };
+
+    sync_iopb_for_process_for_cpu(cpu_id, ports);
+    arm_quantum();
+    set_pending_finish_switch(cpu_id, None);
+    let _ = crate::sync::IrqGuard::unlock_keep_irqs_disabled(s);
+
+    switch_context(ap_idle_ctx_mut_ptr(cpu_id), &next_ctx_val);
+    true
+}
+
+/// Main AP scheduler idle/dispatch loop running on `AP_IDLE_STACKS[cpu_id]`.
+pub extern "C" fn ap_sched_loop(cpu_id: usize) -> ! {
+    if let Some(top) = ap_idle_stack_top(cpu_id) {
+        crate::gdt::set_tss_rsp0_for_cpu(cpu_id, top);
+    }
+    x86_64::instructions::interrupts::enable();
+    loop {
+        x86_64::instructions::interrupts::disable();
+        if !ap_try_dispatch_locked_irqs_off(cpu_id) {
+            // Atomically re-enable interrupts and wait for next hardware IPI.
+            unsafe {
+                core::arch::asm!("sti", "hlt", options(nomem, nostack));
+            }
+        } else {
+            finish_switch_for_cpu(cpu_id);
+            if let Some(top) = ap_idle_stack_top(cpu_id) {
+                crate::gdt::set_tss_rsp0_for_cpu(cpu_id, top);
+            }
+            x86_64::instructions::interrupts::enable();
+        }
+    }
+}
+
+/// Transitions an AP core permanently onto its dedicated `AP_IDLE_STACKS[cpu_id]`
+/// and enters [`ap_sched_loop`].
+pub fn enter_ap_sched_loop(cpu_id: usize, stack_top: u64) -> ! {
+    let aligned_top = stack_top & !0xFu64;
+    unsafe {
+        core::arch::asm!(
+            "cli",
+            "mov rsp, {stack}",
+            "sub rsp, 8",
+            "mov rdi, {cpu}",
+            "jmp {entry}",
+            stack = in(reg) aligned_top,
+            cpu = in(reg) cpu_id,
+            entry = sym ap_sched_loop,
+            options(noreturn)
+        );
+    }
+}
+
 fn schedule_internal(mut s: crate::sync::IrqGuard<'static, Scheduler>, hint_next: Option<u64>) {
     let cpu_id = crate::smp::current_cpu_id();
 
     // Faz 2.2: Uyanma zamanı gelmiş thread'leri uyandır
-    poll_sleeping_processes_locked(&mut s, crate::interrupts::get_tick());
+    let current_tick = crate::interrupts::get_tick();
+    let wake_cpu_mask = if current_tick >= EARLIEST_SLEEP_TICK.load(Ordering::Relaxed) {
+        let mask = collect_waking_sleep_cpus(&s, current_tick);
+        poll_sleeping_processes_locked(&mut s, current_tick);
+        mask
+    } else {
+        0
+    };
 
     // Requeue current to the back and pick the next ready process.
-    let (cur_ctx, next_ctx, prev_pid) = {
+    let (has_cur, next_ctx_val, prev_pid) = {
         let prev_pid = s.current_for_cpu(cpu_id);
-        // Raw pointer to the old current process's saved context (stable in
-        // the static table); null if there was no current process yet.
-        let cur_raw = match prev_pid {
-            Some(p) => s.table.get(&p).map(|p| {
-                (&p.ctx as *const RegisterContext) as *mut RegisterContext
-            }),
-            None => None,
-        };
+        let has_cur = prev_pid.and_then(|p| s.table.get(&p)).is_some();
         if let Some(cur) = prev_pid {
             if let Some(p) = s.table.get_mut(&cur) {
                 p.check_stack_canary();
@@ -388,7 +639,9 @@ fn schedule_internal(mut s: crate::sync::IrqGuard<'static, Scheduler>, hint_next
                     if p.state == ProcessState::Running {
                         p.state = ProcessState::Ready;
                     }
-                    s.ready.push_back(cur);
+                    if cur != 0 {
+                        s.ready.push_back(cur);
+                    }
                 }
             }
         }
@@ -399,8 +652,12 @@ fn schedule_internal(mut s: crate::sync::IrqGuard<'static, Scheduler>, hint_next
             if let Some(p) = s.table.get(&target) {
                 if !p.exited && !p.reaped && (p.state == ProcessState::Ready || p.state == ProcessState::Running) {
                     let on_other_cpu = p.on_cpu.map(|c| c != cpu_id).unwrap_or(false);
-                    let aff_mismatch = p.cpu_affinity.map(|c| c != cpu_id).unwrap_or(false);
-                    if !on_other_cpu && !aff_mismatch {
+                    let aff_ok = if cpu_id >= 1 {
+                        p.cpu_affinity == Some(cpu_id)
+                    } else {
+                        p.cpu_affinity.map(|c| c == 0).unwrap_or(true)
+                    };
+                    if !on_other_cpu && aff_ok {
                         picked_hint = Some(target);
                     }
                 }
@@ -426,69 +683,82 @@ fn schedule_internal(mut s: crate::sync::IrqGuard<'static, Scheduler>, hint_next
                     }
                     arm_quantum();
                     drop(s);
+                    send_wake_reschedule_ipis(wake_cpu_mask, cpu_id);
                     return;
                 }
                 s.set_current_for_cpu(cpu_id, Some(pid));
-                if let Some(p) = s.table.get_mut(&pid) {
+                let (next_ctx_val, ports) = {
+                    let p = s.table.get_mut(&pid).unwrap();
                     if p.state != ProcessState::Exiting {
                         p.state = ProcessState::Running;
                     }
                     p.on_cpu = Some(cpu_id);
                     p.check_stack_canary();
                     crate::gdt::set_tss_rsp0_for_cpu(cpu_id, p.kernel_stack_top());
-                }
-                let ports = s.table.get(&pid).and_then(|p| p.allowed_ports);
+                    (p.ctx, p.allowed_ports)
+                };
                 sync_iopb_for_process_for_cpu(cpu_id, ports);
                 arm_quantum();
-                let next_raw = s.table.get(&pid).map(|p| &p.ctx as *const RegisterContext).unwrap_or(core::ptr::null());
-                (cur_raw.unwrap_or(core::ptr::null_mut()), next_raw, prev_pid)
+                (has_cur, next_ctx_val, prev_pid)
             }
             None => {
-                // Nothing runnable: CPU idles via the idle process (pid 0).
-                if prev_pid == Some(0) {
-                    arm_quantum();
-                    drop(s);
-                    return;
-                }
-                s.set_current_for_cpu(cpu_id, Some(0));
-                let idle_ctx = if let Some(idle_proc) = s.table.get_mut(&0) {
-                    idle_proc.state = ProcessState::Running;
-                    idle_proc.on_cpu = Some(cpu_id);
-                    idle_proc.check_stack_canary();
-                    crate::gdt::set_tss_rsp0_for_cpu(cpu_id, idle_proc.kernel_stack_top());
-                    &idle_proc.ctx as *const RegisterContext
-                } else {
-                    drop(s);
-                    loop {
-                        x86_64::instructions::hlt();
+                if cpu_id >= 1 {
+                    // AP cores NEVER share BSP's pid 0 idle stack/context; return to AP_IDLE_CTXS[cpu_id].
+                    s.set_current_for_cpu(cpu_id, None);
+                    sync_iopb_for_process_for_cpu(cpu_id, None);
+                    if let Some(top) = ap_idle_stack_top(cpu_id) {
+                        crate::gdt::set_tss_rsp0_for_cpu(cpu_id, top);
                     }
-                };
-                arm_quantum();
-                (cur_raw.unwrap_or(core::ptr::null_mut()), idle_ctx, prev_pid)
+                    arm_quantum();
+                    let idle_ctx_val = unsafe { *ap_idle_ctx_ptr(cpu_id) };
+                    (has_cur, idle_ctx_val, prev_pid)
+                } else {
+                    // Nothing runnable on BSP: idle via BSP's pid 0.
+                    if prev_pid == Some(0) {
+                        if let Some(idle_proc) = s.table.get_mut(&0) {
+                            idle_proc.state = ProcessState::Running;
+                            idle_proc.on_cpu = Some(0);
+                        }
+                        arm_quantum();
+                        drop(s);
+                        send_wake_reschedule_ipis(wake_cpu_mask, cpu_id);
+                        return;
+                    }
+                    s.set_current_for_cpu(0, Some(0));
+                    let idle_ctx_val = if let Some(idle_proc) = s.table.get_mut(&0) {
+                        idle_proc.state = ProcessState::Running;
+                        idle_proc.on_cpu = Some(0);
+                        idle_proc.check_stack_canary();
+                        crate::gdt::set_tss_rsp0_for_cpu(0, idle_proc.kernel_stack_top());
+                        idle_proc.ctx
+                    } else {
+                        drop(s);
+                        loop {
+                            x86_64::instructions::hlt();
+                        }
+                    };
+                    arm_quantum();
+                    (has_cur, idle_ctx_val, prev_pid)
+                }
             }
         }
     };
 
-    let should_enable_irqs = crate::sync::IrqGuard::unlock_keep_irqs_disabled(s);
-
-    if cur_ctx.is_null() {
-        switch_context_null_save(next_ctx);
+    if has_cur {
+        set_pending_finish_switch(cpu_id, prev_pid);
     } else {
-        switch_context(cur_ctx, next_ctx);
+        set_pending_finish_switch(cpu_id, None);
+    }
+    let should_enable_irqs = crate::sync::IrqGuard::unlock_keep_irqs_disabled(s);
+    send_wake_reschedule_ipis(wake_cpu_mask, cpu_id);
+
+    if has_cur {
+        switch_context(saved_switch_ctx_mut_ptr(cpu_id), &next_ctx_val);
+    } else {
+        switch_context_null_save(&next_ctx_val);
     }
 
-    // finish_switch: Bağlam değişimi tamamlandıktan sonra, bu CPU'ya geçen yeni iş parçacığı
-    // önceki sürecin (prev_pid) artık eski CPU'da çalışmadığını teyit edip on_cpu'sunu temizler.
-    if let Some(prev) = prev_pid {
-        let mut s = SCHEDULER.lock();
-        let curr = s.current_for_cpu(cpu_id);
-        if let Some(p) = s.table.get_mut(&prev) {
-            // Eğer önceki süreç hâlâ bu CPU üzerinde işaretliyse ve mevcut çalışan kendisi değilse serbest bırak
-            if p.on_cpu == Some(cpu_id) && curr != Some(prev) {
-                p.on_cpu = None;
-            }
-        }
-    }
+    finish_switch_for_cpu(cpu_id);
 
     if should_enable_irqs {
         x86_64::instructions::interrupts::enable();
