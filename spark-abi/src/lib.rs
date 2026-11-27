@@ -11,8 +11,11 @@ pub mod errno {
     pub const ENOMEM: u64 = 12;
     pub const EACCES: u64 = 13;
     pub const EFAULT: u64 = 14;
+    pub const EEXIST: u64 = 17;
     pub const EINVAL: u64 = 22;
     pub const ENOSYS: u64 = 38;
+    pub const ETIMEDOUT: u64 = 110;
+    pub const ECONNREFUSED: u64 = 111;
     pub const EDQUOT: u64 = 122;
     pub const EQUOTA: u64 = 122;
 
@@ -26,8 +29,11 @@ pub mod errno {
     pub const ENOMEM_RET: u64 = (-12i64) as u64;
     pub const EACCES_RET: u64 = (-13i64) as u64;
     pub const EFAULT_RET: u64 = (-14i64) as u64;
+    pub const EEXIST_RET: u64 = (-17i64) as u64;
     pub const EINVAL_RET: u64 = (-22i64) as u64;
     pub const ENOSYS_RET: u64 = (-38i64) as u64;
+    pub const ETIMEDOUT_RET: u64 = (-110i64) as u64;
+    pub const ECONNREFUSED_RET: u64 = (-111i64) as u64;
     pub const EQUOTA_RET: u64 = (-122i64) as u64;
 
     /// Sentinel CPU affinity meaning "may run on any CPU" (fits in positive i64/u32).

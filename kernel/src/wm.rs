@@ -19,6 +19,7 @@ pub enum WmError {
     PermissionDenied,
     SurfaceNotFound,
     StaleHandle,
+    QuotaExceeded,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,6 +239,20 @@ impl WindowManager {
         let clamped_y = y.clamp(WORK_AREA_TOP, (max_h.saturating_sub(clamped_h + DOCK_HEIGHT as u32 + 20)) as i32);
 
         let window_id = self.next_window_id;
+
+        // Register window attachment & enforce window quota in process PCB before mutating WM state
+        {
+            let mut sched = crate::task::process::SCHEDULER.lock();
+            if let Some(proc) = sched.get_process_mut(owner_pid) {
+                if proc.increment_window_count().is_err() {
+                    return Err(WmError::QuotaExceeded);
+                }
+                if !proc.owned_windows.contains(&window_id) {
+                    proc.owned_windows.push(window_id);
+                }
+            }
+        }
+
         self.next_window_id += 1;
 
         // Reset previous focus
@@ -277,17 +292,6 @@ impl WindowManager {
 
         self.mark_window_damage(clamped_x, clamped_y, clamped_w, clamped_h);
         self.mark_top_bar_damage();
-
-        // Register window attachment in process PCB
-        {
-            let mut sched = crate::task::process::SCHEDULER.lock();
-            if let Some(proc) = sched.get_process_mut(owner_pid) {
-                let _ = proc.increment_window_count();
-                if !proc.owned_windows.contains(&window_id) {
-                    proc.owned_windows.push(window_id);
-                }
-            }
-        }
 
         crate::serial_println!("[WM] Process {} created Window {} (surface {}, [{}, {}, {}, {}], FOCUSED)",
             owner_pid, window_id, surface_id, clamped_x, clamped_y, clamped_w, clamped_h);
@@ -639,7 +643,7 @@ impl WindowManager {
 
         let sw = unsafe { crate::gui::VESA.width as i32 };
         let sh = unsafe { crate::gui::VESA.height as i32 };
-        let hud_w = 400.min(sw - 40) as u32;
+        let hud_w = 400.min(sw.saturating_sub(40).max(0)) as u32;
         let hud_h = 100 as u32;
         let hud_x = (sw - hud_w as i32) / 2;
         let hud_y = (sh - hud_h as i32) / 2;
@@ -675,7 +679,7 @@ impl WindowManager {
 
         let sw = unsafe { crate::gui::VESA.width as i32 };
         let sh = unsafe { crate::gui::VESA.height as i32 };
-        let hud_w = 400.min(sw - 40) as u32;
+        let hud_w = 400.min(sw.saturating_sub(40).max(0)) as u32;
         let hud_h = 100 as u32;
         let hud_x = (sw - hud_w as i32) / 2;
         let hud_y = (sh - hud_h as i32) / 2;
@@ -711,7 +715,7 @@ impl WindowManager {
         }
         let sw = unsafe { crate::gui::VESA.width as i32 };
         let sh = unsafe { crate::gui::VESA.height as i32 };
-        let hud_w = 400.min(sw - 40) as u32;
+        let hud_w = 400.min(sw.saturating_sub(40).max(0)) as u32;
         let hud_h = 100 as u32;
         let hud_x = (sw - hud_w as i32) / 2;
         let hud_y = (sh - hud_h as i32) / 2;
@@ -864,19 +868,11 @@ impl WindowManager {
             false
         };
 
-        let purged = {
+        let purged = if can_purge {
+            crate::task::process::finish_terminated_and_wake_parent(caller_pid, 0)
+        } else {
             let mut sched = crate::task::process::SCHEDULER.lock();
-            let need_purge = if can_purge {
-                if let Some(proc) = sched.get_process_mut(caller_pid) {
-                    proc.state = crate::task::process::ProcessState::Exited;
-                    proc.exited = true;
-                    proc.reaped = true;
-                }
-                true
-            } else {
-                !remaining_windows && sched.get_process(caller_pid).is_none()
-            };
-
+            let need_purge = !remaining_windows && sched.get_process(caller_pid).is_none();
             if need_purge {
                 sched.purge_pid(caller_pid);
             }
@@ -1310,7 +1306,7 @@ impl WindowManager {
             let total_items = self.alt_tab.candidates.len().min(8) as u16;
             let card_w = 90u16;
             let card_h = 70u16;
-            let hud_w = (total_items * (card_w + 8) + 12).min(screen_w - 40);
+            let hud_w = (total_items * (card_w + 8) + 12).min(screen_w.saturating_sub(40));
             let hud_h = 90u16;
             let hud_x = (screen_w - hud_w) / 2;
             let hud_y = (screen_h - hud_h) / 2;
@@ -1342,7 +1338,10 @@ impl WindowManager {
                     // Icon
                     crate::gui::draw_icon_glyph(card_x + (card_w / 2) - 8, card_y + 12, win.icon, text_color, bg_color);
                     // Title
-                    let title_text = if win.title.len() > 9 { &win.title[..9] } else { &win.title };
+                    let title_text = match win.title.char_indices().nth(9) {
+                        Some((idx, _)) => &win.title[..idx],
+                        None => &win.title,
+                    };
                     crate::gui::draw_string(card_x + 6, card_y + 44, title_text, text_color, bg_color);
                 }
 
@@ -2091,6 +2090,7 @@ fn wm_err_to_errno(e: WmError) -> u32 {
         WmError::NotFound | WmError::SurfaceNotFound => spark_abi::errno::ENOENT as u32,
         WmError::PermissionDenied => spark_abi::errno::EPERM as u32,
         WmError::InvalidDimensions | WmError::StaleHandle => spark_abi::errno::EINVAL as u32,
+        WmError::QuotaExceeded => spark_abi::errno::EQUOTA as u32,
     }
 }
 
@@ -2181,10 +2181,10 @@ pub fn dispatch_compositor_request_for_caller(
                 Some(w) if w.owner_pid != caller_pid => {
                     CompositorResponse::err(spark_abi::errno::EPERM as u32)
                 }
-                Some(_) => {
-                    wm.focused_window = Some(req.window_id as u64);
-                    CompositorResponse::ok_window(req.window_id)
-                }
+                Some(_) => match wm.raise_to_top_internal(req.window_id as u64) {
+                    Ok(()) => CompositorResponse::ok_window(req.window_id),
+                    Err(e) => CompositorResponse::err(wm_err_to_errno(e)),
+                },
             }
         }
         _ => CompositorResponse::err(spark_abi::errno::ENOSYS as u32),

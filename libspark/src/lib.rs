@@ -166,13 +166,23 @@ pub mod process {
         unsafe { raw_syscall0(SYS_YIELD); }
     }
 
-    /// Çocuk sürecin sonlanmasını bekler ve çıkış kodunu döner
-    pub fn waitpid(pid: u64) -> Result<u64, ErrorCode> {
+    /// Çocuk sürecin sonlanmasını beklemeden kontrol eder (non-blocking)
+    pub fn try_waitpid(pid: u64) -> Result<u64, ErrorCode> {
         let ret = unsafe { raw_syscall1(SYS_WAITPID, pid) as i64 };
         if ret >= 0 {
             Ok(ret as u64)
         } else {
             Err(ErrorCode::from_i64(ret))
+        }
+    }
+
+    /// Çocuk sürecin sonlanmasını bekler ve çıkış kodunu döner
+    pub fn waitpid(pid: u64) -> Result<u64, ErrorCode> {
+        loop {
+            match try_waitpid(pid) {
+                Err(ErrorCode::WouldBlock) => yield_cpu(),
+                res => return res,
+            }
         }
     }
 

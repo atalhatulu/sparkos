@@ -564,3 +564,74 @@ pub fn set_current_allowed_ports(ports: Option<(u16, u16)>) {
         }
     }
 }
+
+/// Marks `pid` as terminated with `exit_code`. If `pid` has a live parent process,
+/// wakes the parent (delivering SIGCHLD and unblocking `waitpid`) and leaves PCB
+/// reaping to `waitpid`; otherwise purges the PCB immediately.
+/// Returns `true` if the PCB was purged.
+pub fn finish_terminated_and_wake_parent(pid: u64, exit_code: u64) -> bool {
+    let current_cpu = crate::smp::current_cpu_id();
+    let mut wake_parent_cpu: Option<usize> = None;
+    let purged = {
+        let mut s = SCHEDULER.lock();
+        let waiting_parent_pid = s
+            .table
+            .get(&pid)
+            .and_then(|p| p.parent_pid)
+            .filter(|ppid| {
+                s.table
+                    .get(ppid)
+                    .map(|parent| {
+                        !parent.exited
+                            && !parent.reaped
+                            && (parent.is_user
+                                || matches!(parent.block_reason, Some(BlockReason::WaitPid(w)) if w == pid))
+                    })
+                    .unwrap_or(false)
+            });
+
+        if let Some(ppid) = waiting_parent_pid {
+            if let Some(proc) = s.table.get_mut(&pid) {
+                proc.exit_code = exit_code;
+                proc.state = ProcessState::Terminated;
+                proc.exited = true;
+                proc.reaped = false;
+            }
+            let mut wake_parent = false;
+            if let Some(parent) = s.table.get_mut(&ppid) {
+                let should_wake = match parent.block_reason {
+                    Some(BlockReason::WaitPid(waited_child)) => waited_child == pid,
+                    _ => parent.state == ProcessState::Blocked,
+                };
+                if should_wake {
+                    parent.state = ProcessState::Ready;
+                    parent.block_reason = None;
+                    wake_parent = true;
+                    if let Some(aff) = parent.cpu_affinity {
+                        if aff >= 1 && aff != current_cpu {
+                            wake_parent_cpu = Some(aff);
+                        }
+                    }
+                }
+                parent.pending_signals |= 1 << SIGCHLD;
+            }
+            if wake_parent && !s.ready.contains(&ppid) {
+                s.ready.push_back(ppid);
+            }
+            false
+        } else {
+            if let Some(proc) = s.table.get_mut(&pid) {
+                proc.exit_code = exit_code;
+                proc.state = ProcessState::Exited;
+                proc.exited = true;
+                proc.reaped = true;
+            }
+            s.purge_pid(pid);
+            true
+        }
+    };
+    if let Some(target_cpu) = wake_parent_cpu {
+        crate::smp::send_reschedule_ipi(target_cpu);
+    }
+    purged
+}
