@@ -313,16 +313,7 @@ pub extern "C" fn syscall_dispatcher(
                     let sched = crate::task::process::SCHEDULER.lock();
                     sched.get_process(arg1).and_then(|p| p.parent_pid) == Some(pid)
                 };
-                is_parent || crate::task::process::with_cap_table(pid, |t| {
-                    t.iter().any(|(_, h)| {
-                        crate::cap::object_identity(*h)
-                            .ok()
-                            .map(|(k, _)| k == crate::cap::ObjectKind::Process)
-                            .unwrap_or(false)
-                            && crate::cap::check_rights(*h, Rights::DESTROY).is_ok()
-                    })
-                })
-                .unwrap_or(false)
+                is_parent || pid_has_cap(pid, crate::cap::ObjectKind::Process, Rights::DESTROY)
             };
             if !authorized {
                 return spark_abi::errno::EPERM_RET;
@@ -930,18 +921,25 @@ fn sys_ipc_create_slot(dma_fd: u64, offset: u64, len: u64) -> u64 {
 /// Maximum raw Ethernet frame length accepted by `sys_net_send_frame`.
 const MAX_NET_FRAME_LEN: usize = 8192;
 
-fn current_has_device_io_cap() -> bool {
-    let pid = crate::task::process::current_pid();
-    crate::task::process::with_cap_table(pid, |t| {
-        t.iter().any(|(_, h)| {
-            crate::cap::object_identity(*h)
-                .ok()
-                .map(|(k, _)| k == crate::cap::ObjectKind::Device)
-                .unwrap_or(false)
-                && crate::cap::check_rights(*h, Rights::IO).is_ok()
-        })
+fn pid_has_cap(pid: u64, kind: crate::cap::ObjectKind, rights: Rights) -> bool {
+    let handles: alloc::vec::Vec<crate::cap::CapHandle> =
+        crate::task::process::with_cap_table(pid, |t| t.iter().map(|(_, h)| *h).collect())
+            .unwrap_or_default();
+    handles.into_iter().any(|h| {
+        crate::cap::object_identity(h)
+            .ok()
+            .map(|(k, _)| k == kind)
+            .unwrap_or(false)
+            && crate::cap::check_rights(h, rights).is_ok()
     })
-    .unwrap_or(false)
+}
+
+fn current_has_device_io_cap() -> bool {
+    pid_has_cap(
+        crate::task::process::current_pid(),
+        crate::cap::ObjectKind::Device,
+        Rights::IO,
+    )
 }
 
 /// Aşama 6.3: Zero-Copy L2 Frame Gönderim Köprüsü.
