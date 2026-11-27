@@ -833,13 +833,15 @@ impl WindowManager {
         let mut taken_caps: alloc::vec::Vec<(u32, crate::cap::CapHandle)> = alloc::vec::Vec::new();
         let should_terminate = {
             let mut sched = crate::task::process::SCHEDULER.lock();
+            let is_running = sched.is_running_on_any_cpu(caller_pid);
             let mut terminate = false;
             if let Some(proc) = sched.get_process_mut(caller_pid) {
                 proc.decrement_window_count();
                 proc.owned_windows.retain(|&wid| wid != window_id);
 
                 if !remaining_windows
-                    && crate::task::process::current_pid() != caller_pid
+                    && !is_running
+                    && proc.on_cpu.is_none()
                     && proc.kind == crate::task::process::ProcessKind::UIBound
                 {
                     proc.state = crate::task::process::ProcessState::Exiting;

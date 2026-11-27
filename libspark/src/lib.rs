@@ -50,6 +50,7 @@ pub enum ErrorCode {
     Fault = 10,           // EFAULT (-14)
     NotSupported = 11,    // ENOSYS (-38)
     QuotaExceeded = 12,   // EDQUOT/EQUOTA (-122)
+    Io = 13,              // EIO (-5)
     Unknown = 255,
 }
 
@@ -58,7 +59,8 @@ impl ErrorCode {
         match code {
             0 => ErrorCode::Success,
             -1 | -13 => ErrorCode::PermissionDenied,
-            -2 => ErrorCode::NotFound,
+            -2 | -3 => ErrorCode::NotFound,
+            -5 => ErrorCode::Io,
             -9 => ErrorCode::BadFileDescriptor,
             -11 => ErrorCode::WouldBlock,
             -12 => ErrorCode::OutOfMemory,
@@ -450,8 +452,8 @@ pub mod net {
     use super::*;
 
     pub const AF_INET: u64 = 0;
-    pub const SOCK_STREAM: u64 = 0;
-    pub const SOCK_DGRAM: u64 = 1;
+    pub const SOCK_STREAM: u64 = 1;
+    pub const SOCK_DGRAM: u64 = 2;
 
     /// Yeni bir soket oluşturur
     pub fn socket(domain: u64, kind: u64) -> Result<u64, ErrorCode> {

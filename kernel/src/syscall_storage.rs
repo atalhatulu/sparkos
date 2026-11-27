@@ -62,6 +62,9 @@ pub fn sys_open(path_ptr: u64, flags: u64) -> u64 {
                     _ => EACCES_RET,
                 };
             }
+            // add_fd_to_current granted a child handle into cap_table; release the
+            // temporary root handle so CapSlot does not leak on every sys_open.
+            let _ = crate::cap::close(cap);
             fd as u64
         }
         Err(e) => {

@@ -57,6 +57,15 @@ static PENDING_FINISH_SWITCH: [AtomicU64; crate::gdt::MAX_CPUS] = [
     AtomicU64::new(NO_PENDING_PID), AtomicU64::new(NO_PENDING_PID),
 ];
 
+/// Exited PIDs whose `on_cpu` clear + parent wakeup must happen on the NEW
+/// stack after `jump_to_initial` leaves the exiting process's kernel stack.
+static PENDING_EXIT_FINISH: [AtomicU64; crate::gdt::MAX_CPUS] = [
+    AtomicU64::new(NO_PENDING_PID), AtomicU64::new(NO_PENDING_PID),
+    AtomicU64::new(NO_PENDING_PID), AtomicU64::new(NO_PENDING_PID),
+    AtomicU64::new(NO_PENDING_PID), AtomicU64::new(NO_PENDING_PID),
+    AtomicU64::new(NO_PENDING_PID), AtomicU64::new(NO_PENDING_PID),
+];
+
 #[inline]
 pub fn ap_idle_stack_top(cpu_id: usize) -> Option<u64> {
     if cpu_id == 0 || cpu_id >= crate::gdt::MAX_CPUS {
@@ -104,9 +113,18 @@ pub(super) fn set_pending_finish_switch(cpu_id: usize, prev_pid: Option<u64>) {
     }
 }
 
+#[inline]
+pub(super) fn set_pending_exit_finish(cpu_id: usize, exited_pid: Option<u64>) {
+    if cpu_id < crate::gdt::MAX_CPUS {
+        PENDING_EXIT_FINISH[cpu_id].store(exited_pid.unwrap_or(NO_PENDING_PID), Ordering::Release);
+    }
+}
+
 /// Completes post-switch cleanup for `cpu_id` while `IF=0` on the target stack:
 /// persists the saved context from `SAVED_SWITCH_CTXS[cpu_id]` into `prev.ctx`
 /// and clears `prev.on_cpu` so another CPU can safely schedule `prev`.
+/// Also finalizes any exited process from `exit_current()` after `jump_to_initial`
+/// has left its kernel stack.
 pub(super) fn finish_switch_for_cpu(cpu_id: usize) {
     if cpu_id >= crate::gdt::MAX_CPUS {
         return;
@@ -121,6 +139,44 @@ pub(super) fn finish_switch_for_cpu(cpu_id: usize) {
                 p.ctx = saved_ctx;
                 p.on_cpu = None;
             }
+        }
+    }
+
+    let exited = PENDING_EXIT_FINISH[cpu_id].swap(NO_PENDING_PID, Ordering::AcqRel);
+    if exited != NO_PENDING_PID {
+        let mut wake_parent_cpu: Option<usize> = None;
+        {
+            let mut s = SCHEDULER.lock();
+            let curr = s.current_for_cpu(cpu_id);
+            let parent_pid = if let Some(p) = s.table.get_mut(&exited) {
+                if p.on_cpu == Some(cpu_id) && curr != Some(exited) {
+                    p.on_cpu = None;
+                }
+                p.parent_pid
+            } else {
+                None
+            };
+            if let Some(parent_pid) = parent_pid {
+                if let Some(parent) = s.table.get_mut(&parent_pid) {
+                    let should_wake = match parent.block_reason {
+                        Some(BlockReason::WaitPid(waited_child)) => waited_child == exited,
+                        _ => parent.state == ProcessState::Blocked,
+                    };
+                    if should_wake {
+                        parent.state = ProcessState::Ready;
+                        parent.block_reason = None;
+                        if let Some(aff) = parent.cpu_affinity {
+                            if aff >= 1 && aff != cpu_id {
+                                wake_parent_cpu = Some(aff);
+                            }
+                        }
+                        s.ready.push_back(parent_pid);
+                    }
+                }
+            }
+        }
+        if let Some(target_cpu) = wake_parent_cpu {
+            crate::smp::send_reschedule_ipi(target_cpu);
         }
     }
 }
@@ -306,6 +362,19 @@ impl Scheduler {
         self.pop_next_ready_filtered(cpu_id, true)
     }
 
+    /// Returns true if `ready` contains at least one runnable process pinned to `cpu_id`.
+    pub(super) fn has_ready_pinned(&self, cpu_id: usize) -> bool {
+        self.ready.iter().any(|&pid| {
+            self.table.get(&pid).map_or(false, |p| {
+                !p.exited
+                    && !p.reaped
+                    && (p.state == ProcessState::Ready || p.state == ProcessState::Exiting)
+                    && p.on_cpu.map(|c| c == cpu_id).unwrap_or(true)
+                    && p.cpu_affinity == Some(cpu_id)
+            })
+        })
+    }
+
     /// Pop the next process eligible to run on `cpu_id`, dropping stale
     /// non-runnable entries and stripping duplicate `pid` entries from `ready`.
     pub(super) fn pop_next_ready(&mut self, cpu_id: usize) -> Option<u64> {
@@ -358,6 +427,12 @@ pub(super) fn alloc_idle() {
             }
         })
     });
+    let kernel_cr3 = super::shared_kernel_cr3().unwrap_or(0);
+    for cpu_id in 1..crate::gdt::MAX_CPUS {
+        unsafe {
+            (*ap_idle_ctx_mut_ptr(cpu_id)).cr3 = kernel_cr3;
+        }
+    }
     let stack_top =
         IDLE_STACK.get().unwrap().as_ptr() as u64 + KERNEL_STACK_SIZE as u64;
     let mut p = Process::new("idle");
@@ -373,7 +448,7 @@ pub(super) fn alloc_idle() {
         r15: 0,
         rsp: stack_top,
         rip: kernel_thread_stub as *const () as usize as u64,
-        cr3: 0, // idle runs in the shared kernel address space
+        cr3: kernel_cr3, // idle runs in the shared kernel address space
         rflags: 0x2,
     };
     let mut s = SCHEDULER.lock();
@@ -413,11 +488,31 @@ pub fn dump_process_stacks() {
 /// process's quantum is exhausted, round-robins to the next ready process.
 /// No-op otherwise (keeps existing behavior identical).
 pub fn timer_tick() {
-    SCHED_TICK.fetch_add(1, Ordering::Relaxed);
+    let tick_num = SCHED_TICK.fetch_add(1, Ordering::Relaxed) + 1;
     let cpu = crate::smp::this_cpu();
     if !cpu.preemption_enabled.load(Ordering::Relaxed) {
         return;
     }
+
+    // Periodically prod online APs that have ready pinned peers waiting so a
+    // non-yielding task on an AP is preempted at quantum boundaries.
+    if (tick_num % (QUANTUM_TICKS as u64) == 0)
+        && crate::smp::AP_SCHED_READY.load(Ordering::Acquire)
+        && crate::smp::online_ap_count() > 0
+    {
+        let mut ap_resched_mask = 0u8;
+        if let Some(s) = SCHEDULER.try_lock() {
+            for ap_cpu in 1..crate::gdt::MAX_CPUS {
+                if crate::smp::is_cpu_online(ap_cpu) && s.has_ready_pinned(ap_cpu) {
+                    ap_resched_mask |= 1u8 << ap_cpu;
+                }
+            }
+        }
+        if ap_resched_mask != 0 {
+            send_wake_reschedule_ipis(ap_resched_mask, crate::smp::current_cpu_id());
+        }
+    }
+
     let left = cpu.ticks_left.load(Ordering::Relaxed);
     let expired_quantum = if left > 1 {
         cpu.ticks_left.store(left - 1, Ordering::Relaxed);
@@ -447,6 +542,36 @@ pub fn timer_tick() {
     }
 }
 
+/// Preempts the current task on an AP from `RESCHEDULE_IPI_VECTOR` when
+/// `need_resched` was raised and the AP is running a non-exiting task.
+pub fn ap_reschedule_from_ipi() {
+    let cpu = crate::smp::this_cpu();
+    if cpu.cpu_id == 0
+        || !crate::smp::PER_CPU_BLOCKS[0]
+            .preemption_enabled
+            .load(Ordering::Relaxed)
+    {
+        return;
+    }
+    if !cpu.need_resched.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    if let Some(s) = SCHEDULER.try_lock() {
+        let Some(pid) = s.current_for_cpu(cpu.cpu_id) else {
+            return;
+        };
+        let is_exiting = s
+            .table
+            .get(&pid)
+            .map(|p| p.state == ProcessState::Exiting || p.exited || p.reaped)
+            .unwrap_or(true);
+        if is_exiting || !s.has_ready_pinned(cpu.cpu_id) {
+            return;
+        }
+        schedule_internal(s, None);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Scheduling core & IOPB sync
 // ---------------------------------------------------------------------------
@@ -455,6 +580,8 @@ pub fn timer_tick() {
 /// next ready one, saves the current kernel context and resumes the next.
 pub fn schedule() {
     debug_assert_eq!(crate::sync::irq_locks_held(), 0, "Hiyerarsi ihlali: schedule() cagirilirken baska hicbir IrqMutex tutulamaz!");
+    // Flush any remote TLB shootdown deferred by an IF=0 caller (e.g. #PF CoW).
+    crate::smp::flush_deferred_tlb_shootdown();
     // Faz 0.6: Timer IRQ'sunda ertelenen ödünç capability iadelerini SCHEDULER kilidi öncesinde işle
     crate::cap::poll_pending_lend_expiries();
     let s = SCHEDULER.lock();
@@ -465,6 +592,7 @@ pub fn schedule() {
 /// O(1) doğrudan hedef adayı (hint_next) geçirir, ready kuyruğu üzerinde O(n) tarama ve kaydırma yapmaz.
 pub fn yield_to(target_pid: u64) {
     debug_assert_eq!(crate::sync::irq_locks_held(), 0, "schedule hiyerarşi ihlali: yield_to()");
+    crate::smp::flush_deferred_tlb_shootdown();
     let s = SCHEDULER.lock();
     schedule_internal(s, Some(target_pid));
 }
@@ -575,6 +703,9 @@ fn ap_try_dispatch_locked_irqs_off(cpu_id: usize) -> bool {
 
 /// Main AP scheduler idle/dispatch loop running on `AP_IDLE_STACKS[cpu_id]`.
 pub extern "C" fn ap_sched_loop(cpu_id: usize) -> ! {
+    crate::smp::PER_CPU_BLOCKS[cpu_id]
+        .preemption_enabled
+        .store(true, Ordering::Release);
     if let Some(top) = ap_idle_stack_top(cpu_id) {
         crate::gdt::set_tss_rsp0_for_cpu(cpu_id, top);
     }
@@ -814,16 +945,22 @@ extern "C" fn switch_context(current: *mut RegisterContext, next: *const Registe
         "mov rdx, [rsi + 48]", // pre-load next RSP
         "mov rcx, [rsi + 56]", // pre-load next RIP
         "mov r8,  [rsi + 72]", // pre-load next RFLAGS
-        // Load the next process's address space (CR3) if set (nonzero).
+        // Load the next process's address space (CR3), falling back to SHARED_KERNEL_CR3_RAW
+        // when ctx.cr3 is 0 so kernel threads/idle never inherit an outgoing user CR3.
         "mov rax, [rsi + 64]",
         "test rax, rax",
-        "jz 1f",
-        "mov cr3, rax",
+        "jnz 1f",
+        "mov rax, [rip + {kcr3}]",
+        "test rax, rax",
+        "jz 2f",
         "1:",
+        "mov cr3, rax",
+        "2:",
         "mov rsp, rdx",        // switch to next stack BEFORE restoring RFLAGS/IF
         "push r8",
         "popfq",
         "jmp rcx", // resume next process
+        kcr3 = sym super::SHARED_KERNEL_CR3_RAW,
     )
 }
 
@@ -848,13 +985,18 @@ extern "C" fn switch_context_null_save(next: *const RegisterContext) {
         "mov r8,  [rdi + 72]", // pre-load next RFLAGS
         "mov rax, [rdi + 64]", // pre-load next CR3
         "test rax, rax",
-        "jz 1f",
-        "mov cr3, rax",
+        "jnz 1f",
+        "mov rax, [rip + {kcr3}]",
+        "test rax, rax",
+        "jz 2f",
         "1:",
+        "mov cr3, rax",
+        "2:",
         "mov rsp, rdx",
         "push r8",
         "popfq",
         "jmp rcx",
+        kcr3 = sym super::SHARED_KERNEL_CR3_RAW,
     )
 }
 
@@ -875,12 +1017,17 @@ pub(super) extern "C" fn jump_to_initial(next: *const RegisterContext) -> ! {
         "mov r8,  [rdi + 72]",
         "mov rax, [rdi + 64]",
         "test rax, rax",
-        "jz 1f",
-        "mov cr3, rax",
+        "jnz 1f",
+        "mov rax, [rip + {kcr3}]",
+        "test rax, rax",
+        "jz 2f",
         "1:",
+        "mov cr3, rax",
+        "2:",
         "mov rsp, rdx",
         "push r8",
         "popfq",
         "jmp rcx",
+        kcr3 = sym super::SHARED_KERNEL_CR3_RAW,
     )
 }

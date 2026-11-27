@@ -64,16 +64,19 @@ pub static SCHEDULER: IrqMutex<Scheduler> = IrqMutex::new(Scheduler::uninit());
 /// time the kernel switches away from its own address space in [`alloc_idle`].
 /// Used to keep kernel execution in a safe shared address space.
 pub(super) static SHARED_KERNEL_CR3: spin::Once<u64> = spin::Once::new();
+/// Lockless atomic mirror of [`SHARED_KERNEL_CR3`] for naked context-switch assembly.
+pub(super) static SHARED_KERNEL_CR3_RAW: AtomicU64 = AtomicU64::new(0);
 
 /// Record the current CR3 as the shared kernel address space. Both capture
 /// points run in the kernel's own table, and `spin::Once` keeps the first
 /// (pristine) capture, so a later call made inside a process's cloned table is
 /// a no-op.
 pub fn capture_shared_kernel_cr3() {
-    SHARED_KERNEL_CR3.call_once(|| {
+    let val = *SHARED_KERNEL_CR3.call_once(|| {
         let (frame, _) = x86_64::registers::control::Cr3::read();
         frame.start_address().as_u64()
     });
+    SHARED_KERNEL_CR3_RAW.store(val, Ordering::Release);
 }
 
 pub fn shared_kernel_cr3() -> Option<u64> {

@@ -68,9 +68,25 @@ pub fn find_fd_in_table(table: &[(u32, CapHandle)], fd: u32) -> Option<CapHandle
 pub fn seed_stdio(table: &mut Vec<(u32, CapHandle)>) -> cap::Result<()> {
     let stdio_cap = cap::create_object(ObjectKind::Fd)?;
     let rw_rights = Rights(3); // READ(1) | WRITE(2)
-    table.push((0, cap::grant(stdio_cap, rw_rights)?));
-    table.push((1, cap::grant(stdio_cap, rw_rights)?));
-    table.push((2, cap::grant(stdio_cap, rw_rights)?));
+    let mut granted: [Option<CapHandle>; 3] = [None; 3];
+    for i in 0..3usize {
+        match cap::grant(stdio_cap, rw_rights) {
+            Ok(h) => granted[i] = Some(h),
+            Err(e) => {
+                for j in 0..i {
+                    if let Some(h) = granted[j] {
+                        let _ = cap::close(h);
+                    }
+                }
+                let _ = cap::close(stdio_cap);
+                return Err(e);
+            }
+        }
+    }
+    let _ = cap::close(stdio_cap);
+    table.push((0, granted[0].unwrap()));
+    table.push((1, granted[1].unwrap()));
+    table.push((2, granted[2].unwrap()));
     Ok(())
 }
 
@@ -78,7 +94,14 @@ pub fn seed_stdio(table: &mut Vec<(u32, CapHandle)>) -> cap::Result<()> {
 /// fd alanına `u32::MAX` (geri dönüşsüz sentinel) yerleştirilir — gerçek fd'lerle çakışmaz.
 pub fn seed_process_exec(table: &mut Vec<(u32, CapHandle)>) -> cap::Result<()> {
     let proc_cap = cap::create_object(ObjectKind::Process)?;
-    let exec_cap = cap::grant(proc_cap, Rights(256))?; // EXECUTE = 256
+    let exec_cap = match cap::grant(proc_cap, Rights(256)) {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = cap::close(proc_cap);
+            return Err(e);
+        }
+    }; // EXECUTE = 256
+    let _ = cap::close(proc_cap);
     table.push((u32::MAX, exec_cap));
     Ok(())
 }

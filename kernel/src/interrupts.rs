@@ -117,10 +117,15 @@ extern "x86-interrupt" fn tlb_shootdown_handler(_stack_frame: InterruptStackFram
     crate::smp::lapic_eoi();
 }
 
-extern "x86-interrupt" fn reschedule_ipi_handler(_stack_frame: InterruptStackFrame) {
+extern "x86-interrupt" fn reschedule_ipi_handler(stack_frame: InterruptStackFrame) {
     sanitize_flags_on_entry();
     crate::smp::handle_reschedule_ipi();
     crate::smp::lapic_eoi();
+    if stack_frame.code_segment.rpl() == PrivilegeLevel::Ring3
+        || (crate::smp::current_cpu_id() >= 1 && crate::sync::irq_locks_held() == 0)
+    {
+        crate::task::process::ap_reschedule_from_ipi();
+    }
 }
 
 extern "x86-interrupt" fn spurious_apic_handler(_stack_frame: InterruptStackFrame) {
@@ -387,7 +392,16 @@ extern "C" fn syscall_entry() {
 #[no_mangle]
 extern "C" fn syscall_handler_inner(num: u64, arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> u64 {
     sanitize_flags_on_entry();
-    crate::syscall::syscall_dispatcher(num, arg1, arg2, arg3, arg4, arg5)
+    let ret = crate::syscall::syscall_dispatcher(num, arg1, arg2, arg3, arg4, arg5);
+    if crate::smp::this_cpu()
+        .need_resched
+        .swap(false, core::sync::atomic::Ordering::AcqRel)
+        && x86_64::instructions::interrupts::are_enabled()
+        && crate::sync::irq_locks_held() == 0
+    {
+        crate::task::process::schedule();
+    }
+    ret
 }
 
 // ========== Page fault ==========

@@ -371,6 +371,7 @@ pub fn probe_and_setup_iommu() -> Option<IommuCapabilities> {
         let gsts_after = read_iommu_reg32(base_phys, GSTS_REG);
         if (gsts_after & GSTS_RTPS) == 0 {
             crate::serial_println!("[IOMMU] WARNING: Timed out waiting for GSTS_RTPS!");
+            free_iommu_tables(root_table_phys, target_bdf.0);
             return None;
         }
         crate::serial_println!(
@@ -380,6 +381,7 @@ pub fn probe_and_setup_iommu() -> Option<IommuCapabilities> {
 
         // 4. Controlled Translation Enable (TE) Activation Sequence
         if !activate_iommu_translation(base_phys, fro_offset, iro_offset, num_fault_records) {
+            free_iommu_tables(root_table_phys, target_bdf.0);
             return None;
         }
 
@@ -644,6 +646,28 @@ fn build_iommu_tables(target_bdf: (u8, u8, u8)) -> Option<u64> {
     Some(root_phys)
 }
 
+fn free_iommu_tables(root_table_phys: u64, target_bus: u8) {
+    let phys_offset = unsafe { crate::memory::PHYS_OFFSET };
+    unsafe {
+        let root_entries =
+            core::slice::from_raw_parts((phys_offset + root_table_phys) as *const RootEntry, 256);
+        let target_entry = &root_entries[target_bus as usize];
+        if target_entry.is_present() {
+            let context_phys = target_entry.lower & !0xFFF;
+            if context_phys != 0 {
+                crate::memory::user_free_frame(PhysFrame::containing_address(PhysAddr::new(
+                    context_phys,
+                )));
+            }
+        }
+        crate::memory::user_free_frame(PhysFrame::containing_address(PhysAddr::new(
+            root_table_phys,
+        )));
+    }
+    teardown_domain1_slpt();
+    *IOMMU_STATE.lock() = IommuState::empty();
+}
+
 // -----------------------------------------------------------------------------
 // Dynamic IOMMU Second-Level Paging Engine
 // -----------------------------------------------------------------------------
@@ -682,7 +706,12 @@ unsafe fn table_all_zero(entries: &[u64]) -> bool {
     entries.iter().all(|&e| e == 0)
 }
 
-unsafe fn unmap_range_and_prune(pml4_phys: u64, phys_addr: u64, pages: u64) {
+unsafe fn unmap_range_and_prune_collect(
+    pml4_phys: u64,
+    phys_addr: u64,
+    pages: u64,
+    pruned: &mut Vec<PhysFrame>,
+) {
     let phys_offset = crate::memory::PHYS_OFFSET;
     let pml4_entries = core::slice::from_raw_parts_mut((phys_offset + pml4_phys) as *mut u64, 512);
     let mut addr = phys_addr;
@@ -723,21 +752,29 @@ unsafe fn unmap_range_and_prune(pml4_phys: u64, phys_addr: u64, pages: u64) {
             addr += 4096;
         }
 
-        // Prune empty PT -> PD -> PDPT hierarchy back to frame pool
+        // Unlink empty PT -> PD -> PDPT hierarchy; caller frees after IOTLB invalidation.
         if table_all_zero(pt_entries) {
             pd_entries[pd_idx] = 0;
-            crate::memory::user_free_frame(PhysFrame::containing_address(PhysAddr::new(pt_phys)));
+            pruned.push(PhysFrame::containing_address(PhysAddr::new(pt_phys)));
 
             if table_all_zero(pd_entries) {
                 pdpt_entries[pdpt_idx] = 0;
-                crate::memory::user_free_frame(PhysFrame::containing_address(PhysAddr::new(pd_phys)));
+                pruned.push(PhysFrame::containing_address(PhysAddr::new(pd_phys)));
 
                 if table_all_zero(pdpt_entries) {
                     pml4_entries[pml4_idx] = 0;
-                    crate::memory::user_free_frame(PhysFrame::containing_address(PhysAddr::new(pdpt_phys)));
+                    pruned.push(PhysFrame::containing_address(PhysAddr::new(pdpt_phys)));
                 }
             }
         }
+    }
+}
+
+unsafe fn unmap_range_and_prune(pml4_phys: u64, phys_addr: u64, pages: u64) {
+    let mut pruned = Vec::new();
+    unmap_range_and_prune_collect(pml4_phys, phys_addr, pages, &mut pruned);
+    for frame in pruned {
+        crate::memory::user_free_frame(frame);
     }
 }
 
@@ -941,10 +978,17 @@ pub fn unmap_iommu_dma_range(phys_addr: u64, pages: u64) -> Result<(), &'static 
         };
 
         unsafe {
-            unmap_range_and_prune(pml4_phys, phys_addr, pages);
-            if state.te_active {
-                invalidate_iotlb_global(state.base_phys, state.iro_offset)?;
+            let mut pruned = Vec::new();
+            unmap_range_and_prune_collect(pml4_phys, phys_addr, pages, &mut pruned);
+            let inv_res = if state.te_active {
+                invalidate_iotlb_global(state.base_phys, state.iro_offset)
+            } else {
+                Ok(())
+            };
+            for frame in pruned {
+                crate::memory::user_free_frame(frame);
             }
+            inv_res?;
         }
         true
     };

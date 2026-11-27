@@ -207,6 +207,7 @@ pub fn run() {
     ring3_service_pair_ipc_and_supervisor_regression();
     smp_live_ipi_tlb_shootdown_regression();
     smp_ap_pinned_execution_regression();
+    smp_ap_preemption_regression();
     crate::regression_harden::run();
 
     crate::serial_println!("[REGRESSION] ALL PASS");
@@ -1333,6 +1334,48 @@ fn smp_ap_pinned_execution_regression() {
             "[REGRESSION] PASS AP CPU 1 pinned execution (1-CPU fallback)"
         );
     }
+}
+
+static AP1_PREEMPT_B_RAN: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn ap1_preempt_non_yielding_a() {
+    use core::sync::atomic::Ordering;
+    assert_eq!(crate::smp::current_cpu_id(), 1);
+    // Spin without yielding until Task B (also pinned to CPU 1) preempts us and runs.
+    while !AP1_PREEMPT_B_RAN.load(Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+}
+
+extern "C" fn ap1_preempt_peer_b() {
+    use core::sync::atomic::Ordering;
+    assert_eq!(crate::smp::current_cpu_id(), 1);
+    AP1_PREEMPT_B_RAN.store(true, Ordering::Release);
+}
+
+fn smp_ap_preemption_regression() {
+    use core::sync::atomic::Ordering;
+    if crate::smp::online_cpu_count() < 2 {
+        crate::serial_println!("[REGRESSION] PASS AP CPU 1 preemption (1-CPU fallback)");
+        return;
+    }
+    let baseline = memory::get_memory_stats().0;
+    AP1_PREEMPT_B_RAN.store(false, Ordering::Release);
+    let pid_a = process::create_kernel_process_pinned("ap1-preempt-a", ap1_preempt_non_yielding_a, 1);
+    let pid_b = process::create_kernel_process_pinned("ap1-preempt-b", ap1_preempt_peer_b, 1);
+    crate::smp::send_reschedule_ipi(1);
+    assert_eq!(process::waitpid(pid_a).expect("waitpid ap1-preempt-a"), 0);
+    assert_eq!(process::waitpid(pid_b).expect("waitpid ap1-preempt-b"), 0);
+    assert!(AP1_PREEMPT_B_RAN.load(Ordering::Acquire));
+    dispose(pid_a);
+    dispose(pid_b);
+    assert_eq!(
+        memory::get_memory_stats().0,
+        baseline,
+        "AP CPU 1 preemption regression leaked physical frames"
+    );
+    crate::serial_println!("[REGRESSION] PASS AP CPU 1 preemption (2 pinned tasks)");
 }
 
 

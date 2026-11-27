@@ -65,6 +65,14 @@ pub extern "C" fn syscall_dispatcher(
             if syscall_cap::check_fd_access(arg1 as u32, Rights(128)).is_err() {
                 return EACCES;
             }
+            if arg1 >= crate::net_socket::SOCKET_FD_BASE as u64 {
+                let _ = syscall_cap::remove_fd_from_current(arg1 as u32);
+                return if crate::net_socket::close_socket_fd(arg1 as usize) {
+                    0
+                } else {
+                    spark_abi::errno::EBADF_RET
+                };
+            }
             crate::syscall_storage::sys_close(arg1)
         }
         SYS_LSEEK => {
@@ -298,6 +306,9 @@ pub extern "C" fn syscall_dispatcher(
             }
         }
         SYS_SIGACTION => {
+            if arg2 != 0 && arg2 >= crate::memory::USER_ADDR_LIMIT {
+                return EINVAL_RET;
+            }
             match crate::task::process::register_signal_handler(arg1 as u32, arg2) {
                 Ok(_) => 0,
                 Err(_) => EINVAL_RET,
@@ -368,8 +379,22 @@ fn copy_ipc_msg_to_user(
     out_status_ptr: u64,
     max_len: u64,
 ) -> u64 {
+    let close_msg_cap = |cap_opt: Option<crate::cap::CapHandle>| {
+        if let Some(cap) = cap_opt {
+            let _ = crate::cap::close(cap);
+        }
+    };
+
+    if (out_cap_ptr != 0 && crate::sec_mem::check_user_write_range(out_cap_ptr, 8).is_err())
+        || (out_status_ptr != 0 && crate::sec_mem::check_user_write_range(out_status_ptr, 4).is_err())
+    {
+        close_msg_cap(msg.capability);
+        return EFAULT;
+    }
+
     let n = core::cmp::min(msg.payload.len(), max_len as usize);
     if crate::sec_mem::copy_to_user(buf_ptr, &msg.payload[..n]).is_err() {
+        close_msg_cap(msg.capability);
         return EFAULT;
     }
 
@@ -398,12 +423,18 @@ fn copy_ipc_msg_to_user(
 
     if out_cap_ptr != 0 {
         if let Some(ref cap_bytes) = cap_bytes_opt {
-            let _ = crate::sec_mem::copy_to_user(out_cap_ptr, cap_bytes);
+            if crate::sec_mem::copy_to_user(out_cap_ptr, cap_bytes).is_err() {
+                close_msg_cap(msg.capability);
+                return EFAULT;
+            }
         }
     }
 
     if out_status_ptr != 0 {
-        let _ = crate::sec_mem::copy_to_user(out_status_ptr, &cap_status.to_le_bytes());
+        if crate::sec_mem::copy_to_user(out_status_ptr, &cap_status.to_le_bytes()).is_err() {
+            close_msg_cap(msg.capability);
+            return EFAULT;
+        }
     }
 
     n as u64
@@ -507,6 +538,7 @@ fn sys_ipc_create_endpoint(capacity: u64) -> u64 {
         crate::ipc::register_endpoint_owner(ep_id, pid as u32);
         ep_id as u64
     } else {
+        crate::ipc::cleanup_unregistered_endpoint(ep_id, ep_root);
         serial_println!("[SYSCALL] SYS_IPC_CREATE_ENDPOINT EACCES: fd {} already taken", ep_id);
         EACCES
     }
@@ -583,14 +615,16 @@ fn sys_ioperm(start_port: u64, end_port: u64, enable: u64) -> u64 {
         return e.to_errno_ret();
     }
 
+    let cpu_id = crate::smp::current_cpu_id();
     if enable != 0 {
-        crate::gdt::allow_port_range(start_port as u16, end_port as u16);
-        crate::task::process::set_current_allowed_ports(Some((start_port as u16, end_port as u16)));
-        serial_println!("[SYSCALL] sys_ioperm: enabled ports {:#x}..={:#x} for pid {}", start_port, end_port, pid);
+        let ports = Some((start_port as u16, end_port as u16));
+        crate::task::process::set_current_allowed_ports(ports);
+        crate::task::process::sync_iopb_for_process_for_cpu(cpu_id, ports);
+        serial_println!("[SYSCALL] sys_ioperm: enabled ports {:#x}..={:#x} for pid {} on cpu {}", start_port, end_port, pid, cpu_id);
     } else {
-        crate::gdt::deny_port_range(start_port as u16, end_port as u16);
         crate::task::process::set_current_allowed_ports(None);
-        serial_println!("[SYSCALL] sys_ioperm: disabled ports {:#x}..={:#x} for pid {}", start_port, end_port, pid);
+        crate::task::process::sync_iopb_for_process_for_cpu(cpu_id, None);
+        serial_println!("[SYSCALL] sys_ioperm: disabled ports {:#x}..={:#x} for pid {} on cpu {}", start_port, end_port, pid, cpu_id);
     }
 
     0

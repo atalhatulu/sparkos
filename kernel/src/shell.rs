@@ -643,7 +643,17 @@ impl Shell {
                 writeln!(w, "User Mode (Ring 3) ELF yukleniyor...").unwrap();
                 drop(w);
                 let hello_elf = include_bytes!("../../fixtures/hello.elf");
-                if let Err(e) = crate::user::exec_elf(hello_elf) {
+                let exec_res = crate::task::process::exec_elf_proc("hello", hello_elf).map(|pid| {
+                    let _ = crate::task::process::waitpid(pid);
+                    crate::task::process::release_process_address_space(pid);
+                    let mut sched = crate::task::process::SCHEDULER.lock();
+                    if let Some(proc) = sched.get_process_mut(pid) {
+                        crate::cap::destroy_process_cspace(&mut proc.cap_table);
+                    }
+                    sched.purge_pid(pid);
+                    crate::task::PROCESS_LIST.lock().remove(&pid);
+                });
+                if let Err(e) = exec_res {
                     w = x86_64::instructions::interrupts::without_interrupts(|| WRITE_LOCK.lock());
                     w.set_color(Color::LightRed, Color::Black);
                     writeln!(w, "ELF Error: {}", e).unwrap();
@@ -659,7 +669,17 @@ impl Shell {
                 drop(w);
                 match crate::fs::read_file_from_path(&resolved) {
                     Ok(elf_bytes) => {
-                        if let Err(e) = crate::user::exec_elf(&elf_bytes) {
+                        let exec_res = crate::task::process::exec_elf_proc(&resolved, &elf_bytes).map(|pid| {
+                            let _ = crate::task::process::waitpid(pid);
+                            crate::task::process::release_process_address_space(pid);
+                            let mut sched = crate::task::process::SCHEDULER.lock();
+                            if let Some(proc) = sched.get_process_mut(pid) {
+                                crate::cap::destroy_process_cspace(&mut proc.cap_table);
+                            }
+                            sched.purge_pid(pid);
+                            crate::task::PROCESS_LIST.lock().remove(&pid);
+                        });
+                        if let Err(e) = exec_res {
                             w = x86_64::instructions::interrupts::without_interrupts(|| WRITE_LOCK.lock());
                             w.set_color(Color::LightRed, Color::Black);
                             writeln!(w, "ELF Calistirma Hatasi: {}", e).unwrap();
